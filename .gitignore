@@ -1,0 +1,15 @@
+# Design notes and plans are kept outside version control.
+note/
+
+# Build artifacts
+/dist/
+/tun
+/tun.exe
+*.test
+*.out
+coverage.*
+
+# Local state
+/tmp/
+*.tun-part
+*.tun-part.idx
