@@ -1,0 +1,182 @@
+# tun
+
+`tun` is a cross platform command line tool that builds a self organising,
+encrypted tunnel mesh between instances. A single process can listen, dial out
+or relay; instances authenticate each other with keys, flood signed link state
+records and route streams along source routes. Every instance exposes an HTTP
+API for port mappings, directory queries and file transfers.
+
+```
+  app ──TCP──> [instance A] ══tunnel (TCP or UDP/QUIC)══> [instance B] ──TCP──> target_host:target_port
+  127.0.0.1:5432     │                                        │
+                HTTP API :7801                          HTTP API :7802
+
+  multi hop, no single point:
+  [A] ══> [R1] ══> [B]        the path is written into the OPEN frame
+    └────> [R2] ────┘         links can fail over without operator action
+```
+
+## Highlights
+
+- **Two carriers**: TCP (TLS 1.3 plus a frame multiplexer with credit based
+  flow control and a session pool) and UDP (QUIC with built in TLS 1.3).
+- **Link state mesh**: signed LSAs, epoch based record rollover, `maps_digest`
+  anti entropy, BFS source routing with deterministic tie breaking.
+- **Admission**: `trust-list` (default, pinned public keys) or `network-key`
+  (shared key derives a CA), plus optional name pinning.
+- **Port mappings**: `POST /v1/mappings` opens a local port and bridges every
+  connection into the mesh; the target instance authorises with export rules.
+- **File transfer**: `POST /v1/files/push` and `/v1/files/pull` with chunk and
+  whole file SHA-256 verification, resume, rate limiting, pause and destructive
+  cancel.
+- **Optional end to end encryption** (`--e2e=off|preferred|required`) so a relay
+  only forwards ciphertext for port mappings.
+- **Security by default**: TLS 1.3 only, mutual authentication, no session
+  resumption, zero trust exports and file rules, loopback only API.
+
+## Quick start
+
+```bash
+# 1. identities
+tun keygen --name db-host --key-file db-host.key.json
+tun keygen --name client-a --key-file client-a.key.json
+
+# 2. a trust list on each side (node_id and public key come from `tun id`)
+cat > db-host.trust.json <<'EOF'
+{ "version": 1, "peers": [
+  { "name": "db-host",  "public_key": "<base64>", "node_id": "<32 hex>" },
+  { "name": "client-a", "public_key": "<base64>", "node_id": "<32 hex>" }
+] }
+EOF
+
+# 3. the target instance exports one local service and one file prefix
+tun listen --name db-host --key-file db-host.key.json --trust-file db-host.trust.json \
+  --listen tcp://0.0.0.0:7000 --api-port 7801 \
+  --export 127.0.0.1:5432 --file-export /srv/backup:rw
+
+# 4. the client dials it and creates a mapping through the API
+tun connect --name client-a --key-file client-a.key.json --trust-file client-a.trust.json \
+  --connect tcp://db-host:7000 --api-port 7802 --file-local-root /srv/data:rw
+
+tun map create --api http://127.0.0.1:7802 --target db-host --local-port 15432 --target-port 5432
+psql -h 127.0.0.1 -p 15432        # reaches db-host:5432 through the tunnel
+
+tun files push --api http://127.0.0.1:7802 --target db-host \
+  --local-path /srv/data/dump.sql --target-path /srv/backup/dump.sql
+```
+
+`relay` mode combines `--listen` and `--connect`; a relay forwards streams for
+other instances unless `--forward=false`.
+
+## Configuration
+
+Every startup parameter exists as a flag, as a `TUN_*` environment variable and
+as a key in an optional JSONC file (`--config`). Precedence is
+**flag > environment > config file > default**. Unknown options are rejected,
+and a secret (`--api-token`, `--network-key`) can only come from the
+environment or a file, never from the command line.
+
+```bash
+TUN_API_PORT=7801 TUN_EXPORT="127.0.0.1:5432,10.0.0.0/24:8000-8100" tun listen ...
+```
+
+`internal/config` holds the full parameter table; `tun help` lists the common
+ones and the table is enforced by a test that fails if an option lacks its
+environment variable.
+
+## HTTP API
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/v1/healthz` | liveness |
+| GET | `/v1/status` | identity, view digest, links, counters, name conflict |
+| GET | `/v1/peers` | network members with hop, via and state |
+| GET | `/v1/links` | established links with carrier, RTT and counters |
+| GET | `/v1/mappings?scope=local\|network` | mappings |
+| POST | `/v1/mappings` | create a mapping (idempotent) |
+| GET/DELETE | `/v1/mappings/{id}` | inspect or delete (drains, releases the port) |
+| POST | `/v1/files/push`, `/v1/files/pull` | transfer a file (`?wait=false` for 202) |
+| GET | `/v1/files/transfers` | transfer registry |
+| GET | `/v1/files/transfers/{id}` | transfer detail |
+| POST | `/v1/files/transfers/{id}/pause` | pause, keeping temporary files |
+| DELETE | `/v1/files/transfers/{id}` | destructive cancel, deleting temporary files |
+| GET | `/v1/metrics` | counters (loopback only) |
+
+Requests are protected by a method whitelist, `Origin` rejection, `Host`
+validation, an optional bearer token (mandatory off loopback, together with
+TLS), a token bucket, a concurrency cap, a 64 KiB body cap and strict JSON
+decoding. Errors use a stable envelope: `{"error":{"code":"…","message":"…"}}`.
+
+## Security notes
+
+- A relay terminates TLS and, with `--e2e=off` (the default), can see the
+  payload it forwards. Use trusted relays, `--forward=false` or
+  `--e2e=required` for port mappings.
+- `network-key` mode means every key holder can mint identities; `trust-list`
+  binds names to keys. `--pin-names=on` protects already seen names.
+- Export rules and file rules are zero trust: without them an instance refuses
+  every mapping and every file transfer.
+- Control records carry a ±300s time window, so keep clocks in sync.
+- Destructive cancel cannot be undone and does not guarantee the peer had not
+  already landed the file; pause is the reversible stop.
+
+## Build and test
+
+```bash
+make build          # dist/tun
+make cross          # six platform binaries plus SHA256SUMS
+make test           # unit and integration tests
+make race           # everything under -race
+make e2e            # the five node acceptance test (-tags e2e)
+make fuzz           # wire decoder fuzz targets
+```
+
+The acceptance test (`test/e2e`) builds five instances in one process tree —
+`node-a -UDP-> node-c`, `node-b -TCP-> node-c`, `node-d -UDP-> node-c`,
+`node-e -TCP-> node-d` — and drives the HTTP API to verify membership and hop
+counts, port mappings for seven node pairs (direct, relayed and three hop,
+mixed carriers) with byte exact round trips, network wide mapping visibility,
+and file push plus pull for four node pairs with checksum verification.
+
+## Known limitations
+
+- File transfers reject end to end encryption (`E2E_UNSUPPORTED`); port
+  mappings support it.
+- Linux is the validated platform. Windows and macOS are cross compiled but
+  their platform specific behaviour (socket options, ACLs, firewalls) has not
+  been exercised on real machines.
+- No NAT traversal, no inner UDP mapping, no SOCKS5, no TUN device, no online
+  key rotation and no runtime reload of trust lists or export rules.
+- Mappings are not persisted: restarting an instance drops its mappings.
+- Fault injection (`tc netem`) and long running soak tests are not automated in
+  this repository; the race detector and the acceptance test are.
+
+## Layout
+
+```
+cmd/tun            entry point
+internal/app       composition root (identity, mesh, transport, proxy, mappings, files, api)
+internal/api       HTTP API
+internal/cli       subcommands and API client
+internal/config    flags, environment and JSONC merging
+internal/file      file transfer
+internal/identity  keys, certificates, trust lists, pins, TLS profiles
+internal/mapping   port mappings
+internal/mesh      link state, routing, naming, synchronisation
+internal/mux       TCP frame multiplexer
+internal/obs       logging, counters, event bus
+internal/proxy     endpoint, relay and target data plane
+internal/target    target policy and dialling
+internal/transport links, handshake, TCP and QUIC carriers
+internal/wire      frame, envelope and OPEN codecs
+test/e2e           five node acceptance test
+```
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | success |
+| 1 | runtime error |
+| 2 | configuration or validation error (all problems are listed) |
+| 3 | a listener or the API could not bind |

@@ -1,0 +1,1028 @@
+// Package cli implements the tun subcommands: instance modes, key management
+// and the HTTP API client commands.
+package cli
+
+import (
+	"context"
+	cryptorand "crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	mathrand "math/rand/v2"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"tun/internal/api"
+	"tun/internal/app"
+	"tun/internal/config"
+	"tun/internal/file"
+	"tun/internal/identity"
+	"tun/internal/target"
+	"tun/internal/transport"
+	"tun/internal/wire"
+)
+
+// Exit codes.
+const (
+	ExitOK      = 0
+	ExitError   = 1
+	ExitConfig  = 2
+	ExitBind    = 3
+	ExitSignal  = 130
+	ExitFailure = 70
+)
+
+// Version is injected at build time.
+var Version = "dev"
+
+// Env is the process environment used by the CLI.
+type Env struct {
+	Stdout io.Writer
+	Stderr io.Writer
+	Getenv func(string) string
+	Args   []string
+}
+
+// Run dispatches a subcommand and returns the exit code.
+func Run(env Env) int {
+	if env.Stdout == nil {
+		env.Stdout = os.Stdout
+	}
+	if env.Stderr == nil {
+		env.Stderr = os.Stderr
+	}
+	if env.Getenv == nil {
+		env.Getenv = os.Getenv
+	}
+	if len(env.Args) == 0 {
+		printUsage(env.Stdout)
+		return ExitOK
+	}
+
+	cmd := env.Args[0]
+	rest := env.Args[1:]
+	switch cmd {
+	case "version", "--version", "-v":
+		fmt.Fprintf(env.Stdout, "tun %s\n", Version)
+		return ExitOK
+	case "help", "--help", "-h":
+		printUsage(env.Stdout)
+		return ExitOK
+	case "keygen":
+		return runKeygen(env, rest)
+	case "id":
+		return runID(env, rest)
+	case "listen", "connect", "relay":
+		return runInstance(env, cmd, rest)
+	case "map", "peers", "status", "links", "files":
+		return runClient(env, cmd, rest)
+	case "doctor":
+		return runDoctor(env, rest)
+	default:
+		fmt.Fprintf(env.Stderr, "unknown command %q\n\n", cmd)
+		printUsage(env.Stderr)
+		return ExitConfig
+	}
+}
+
+func printUsage(w io.Writer) {
+	fmt.Fprint(w, `tun - a self organising tunnel mesh
+
+Instance modes:
+  tun listen   --name NAME --key-file FILE --trust-file FILE --listen tcp://0.0.0.0:7000 --api-port 7801
+  tun connect  --name NAME --key-file FILE --trust-file FILE --connect tcp://host:7000 --api-port 7801
+  tun relay    --name NAME --key-file FILE --trust-file FILE --listen ... --connect ... --api-port 7801
+
+Key management:
+  tun keygen   --name NAME --key-file FILE [--network-key]
+  tun id       --key-file FILE
+
+Client commands (use --api and TUN_API_TOKEN):
+  tun map list | create --target NAME --local-port N --target-port M | delete ID
+  tun peers | status | links
+  tun files push --target NAME --target-path PATH --local-path PATH
+  tun files pull --target NAME --target-path PATH --local-path PATH
+  tun files list | get ID | pause ID | cancel ID
+
+Every option has an equivalent TUN_* environment variable; run
+"tun help" for the full list.
+`)
+}
+
+func parse(env Env, args []string) (*config.Config, error) {
+	return config.Parse(args, env.Getenv)
+}
+
+// ---------------------------------------------------------------- keygen / id
+
+func runKeygen(env Env, args []string) int {
+	cfg, err := parse(env, args)
+	if err != nil {
+		fmt.Fprintf(env.Stderr, "tun keygen: %v\n", err)
+		return ExitConfig
+	}
+	name := cfg.String("name")
+	path := cfg.String("key-file")
+	var problems []string
+	if !wire.ValidName(name) {
+		problems = append(problems, "--name must be a valid instance name")
+	}
+	if path == "" {
+		problems = append(problems, "--key-file is required")
+	}
+	if len(problems) > 0 {
+		for _, p := range problems {
+			fmt.Fprintf(env.Stderr, "tun keygen: %s\n", p)
+		}
+		return ExitConfig
+	}
+
+	if _, err := os.Stat(path); err == nil {
+		fmt.Fprintf(env.Stderr, "tun keygen: %s already exists\n", path)
+		return ExitConfig
+	}
+
+	id, kf, err := identity.Generate(name)
+	if err != nil {
+		fmt.Fprintf(env.Stderr, "tun keygen: %v\n", err)
+		return ExitError
+	}
+	if err := kf.Save(path); err != nil {
+		fmt.Fprintf(env.Stderr, "tun keygen: %v\n", err)
+		return ExitError
+	}
+	fmt.Fprintf(env.Stdout, "wrote %s (mode 0600)\n", path)
+	fmt.Fprintf(env.Stdout, "name:        %s\n", id.Name)
+	fmt.Fprintf(env.Stdout, "node_id:     %s\n", id.NodeID)
+	fmt.Fprintf(env.Stdout, "fingerprint: %s\n", id.Fingerprint)
+
+	if hasFlag(args, "--network-key") {
+		key := make([]byte, 32)
+		if _, err := cryptorand.Read(key); err != nil {
+			fmt.Fprintf(env.Stderr, "tun keygen: %v\n", err)
+			return ExitError
+		}
+		fmt.Fprintf(env.Stdout, "network_key: %s\n", hex.EncodeToString(key))
+	}
+	return ExitOK
+}
+
+func hasFlag(args []string, name string) bool {
+	for _, a := range args {
+		if a == name || strings.HasPrefix(a, name+"=") {
+			return true
+		}
+	}
+	return false
+}
+
+func runID(env Env, args []string) int {
+	cfg, err := parse(env, args)
+	if err != nil {
+		fmt.Fprintf(env.Stderr, "tun id: %v\n", err)
+		return ExitConfig
+	}
+	path := cfg.String("key-file")
+	if path == "" {
+		fmt.Fprintln(env.Stderr, "tun id: --key-file is required")
+		return ExitConfig
+	}
+	id, _, err := identity.LoadKeyFile(path, cfg.Bool("allow-insecure-key-perms"))
+	if err != nil {
+		fmt.Fprintf(env.Stderr, "tun id: %v\n", err)
+		return ExitConfig
+	}
+	out := map[string]string{
+		"name":        id.Name,
+		"node_id":     id.NodeID.String(),
+		"fingerprint": id.Fingerprint,
+		"public_key":  base64.StdEncoding.EncodeToString(id.Pub),
+		"e2e_pub":     hex.EncodeToString(id.E2EPub.Bytes()),
+	}
+	enc := json.NewEncoder(env.Stdout)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(out)
+	return ExitOK
+}
+
+// ---------------------------------------------------------------- instance
+
+func runInstance(env Env, mode string, args []string) int {
+	cfg, err := parse(env, args)
+	if err != nil {
+		fmt.Fprintf(env.Stderr, "tun %s: %v\n", mode, err)
+		return ExitConfig
+	}
+	problems := validateInstance(cfg, mode)
+	if len(problems) > 0 {
+		for _, p := range problems {
+			fmt.Fprintf(env.Stderr, "tun %s: %s\n", mode, p)
+		}
+		return ExitConfig
+	}
+
+	logger := newLogger(env.Stderr, cfg.String("log-level"))
+
+	id, _, err := identity.LoadKeyFile(cfg.String("key-file"), cfg.Bool("allow-insecure-key-perms"))
+	if err != nil {
+		fmt.Fprintf(env.Stderr, "tun %s: %v\n", mode, err)
+		return ExitConfig
+	}
+	if id.Name != cfg.String("name") {
+		fmt.Fprintf(env.Stderr, "tun %s: key file belongs to %q, not %q\n", mode, id.Name, cfg.String("name"))
+		return ExitConfig
+	}
+	if identity.PermsAreInsecure(cfg.String("key-file")) {
+		logger.Warn("key file permissions are wider than 0600", "file", cfg.String("key-file"))
+	}
+
+	admission := cfg.String("admission")
+	var auth *identity.Auth
+	var ownCert []byte
+	switch admission {
+	case "trust-list":
+		tl, err := identity.LoadTrustList(cfg.String("trust-file"))
+		if err != nil {
+			fmt.Fprintf(env.Stderr, "tun %s: %v\n", mode, err)
+			return ExitConfig
+		}
+		auth = &identity.Auth{Mode: identity.ModeTrustList, Trust: tl}
+	case "network-key":
+		ca, err := networkCA(cfg, env)
+		if err != nil {
+			fmt.Fprintf(env.Stderr, "tun %s: %v\n", mode, err)
+			return ExitConfig
+		}
+		ownCert, err = ca.IssueLeaf(id)
+		if err != nil {
+			fmt.Fprintf(env.Stderr, "tun %s: %v\n", mode, err)
+			return ExitConfig
+		}
+		auth = &identity.Auth{Mode: identity.ModeNetworkKey, CA: ca}
+	}
+
+	var pins *identity.PinStore
+	if mode := cfg.String("pin-names"); mode != "off" {
+		pins, err = identity.OpenPinStore(identity.PinMode(mode), cfg.String("state-dir"))
+		if err != nil {
+			fmt.Fprintf(env.Stderr, "tun %s: %v\n", mode, err)
+			return ExitConfig
+		}
+	}
+
+	exports, err := parseExports(cfg)
+	if err != nil {
+		fmt.Fprintf(env.Stderr, "tun %s: %v\n", mode, err)
+		return ExitConfig
+	}
+	filePolicy, err := parseFilePolicy(cfg)
+	if err != nil {
+		fmt.Fprintf(env.Stderr, "tun %s: %v\n", mode, err)
+		return ExitConfig
+	}
+
+	token, err := readSecret(cfg, "api-token-file", "api-token")
+	if err != nil {
+		fmt.Fprintf(env.Stderr, "tun %s: %v\n", mode, err)
+		return ExitConfig
+	}
+
+	reserved := map[uint16]string{}
+	apiPort := uint16(cfg.Int("api-port"))
+	reserved[apiPort] = "the API"
+	for _, ep := range cfg.Strings("listen") {
+		if _, addr, err := transport.ParseAddr(ep); err == nil {
+			if _, portStr, err := net.SplitHostPort(addr); err == nil {
+				if p, err := strconv.Atoi(portStr); err == nil && p > 0 {
+					reserved[uint16(p)] = "a tunnel listener"
+				}
+			}
+		}
+	}
+
+	appCfg := app.Config{
+		Identity:           id,
+		Auth:               auth,
+		Mode:               mode,
+		Agent:              "tun/" + Version,
+		Logger:             logger,
+		Forward:            cfg.Bool("forward"),
+		Endpoints:          advertisedEndpoints(cfg),
+		E2E:                cfg.String("e2e"),
+		NameConflictPolicy: cfg.String("name-conflict-policy"),
+		MapPropagation:     cfg.String("map-propagation"),
+		MaxMembers:         cfg.Int("max-members"),
+		MaxHops:            cfg.Int("max-hops"),
+		LSARefresh:         cfg.Duration("lsa-refresh"),
+		LSATTL:             cfg.Duration("lsa-ttl"),
+		PoolSize:           cfg.Int("pool-size"),
+		Keepalive:          cfg.Duration("keepalive"),
+		DrainTimeout:       cfg.Duration("drain-timeout"),
+		HandshakeTimeout:   10 * time.Second,
+		Exports:            exports,
+		AllowMetadata:      cfg.Bool("allow-metadata-address"),
+		TargetDialTimeout:  cfg.Duration("target-dial-timeout"),
+		MaxMappings:        cfg.Int("max-mappings"),
+		MaxConnsPerMapping: cfg.Int("max-conns-per-mapping"),
+		MaxConnections:     cfg.Int("max-connections"),
+		AllowPublicBind:    cfg.Bool("allow-public-bind"),
+		ReservedPorts:      reserved,
+		Pins:               pins,
+		OwnCertDER:         ownCert,
+		FilePolicy:         filePolicy,
+		FileMaxSize:        uint64(cfg.Int("file-max-size")),
+		FileMaxTransfers:   cfg.Int("max-transfers"),
+		FileMaxRate:        uint64(cfg.Int("max-file-rate")),
+		FileTimeout:        cfg.Duration("file-timeout"),
+		FileHistory:        cfg.Int("transfer-history"),
+	}
+
+	instance, err := app.New(appCfg)
+	if err != nil {
+		fmt.Fprintf(env.Stderr, "tun %s: %v\n", mode, err)
+		return ExitConfig
+	}
+	defer instance.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := instance.Start(ctx); err != nil {
+		fmt.Fprintf(env.Stderr, "tun %s: %v\n", mode, err)
+		return ExitError
+	}
+
+	var bound []string
+	for _, ep := range cfg.Strings("listen") {
+		addr, err := instance.Listen(ctx, ep)
+		if err != nil {
+			fmt.Fprintf(env.Stderr, "tun %s: cannot bind %s: %v\n", mode, ep, err)
+			return ExitBind
+		}
+		bound = append(bound, addr)
+	}
+
+	apiAddr, err := instance.StartAPI(ctx, apiConfigFrom(cfg, mode, token))
+	if err != nil {
+		fmt.Fprintf(env.Stderr, "tun %s: cannot start the API: %v\n", mode, err)
+		return ExitBind
+	}
+
+	for _, ep := range cfg.Strings("connect") {
+		go supervise(ctx, instance, ep, logger)
+	}
+
+	printBanner(env.Stdout, cfg, id, mode, admission, bound, apiAddr, exports, filePolicy)
+
+	sig := make(chan os.Signal, 2)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	<-sig
+	logger.Info("shutting down")
+	if instance.API != nil {
+		instance.API.SetShuttingDown(true)
+	}
+	cancel()
+	instance.Close()
+	return ExitOK
+}
+
+func validateInstance(cfg *config.Config, mode string) []string {
+	var problems []string
+	add := func(format string, args ...any) {
+		problems = append(problems, fmt.Sprintf(format, args...))
+	}
+
+	if !wire.ValidName(cfg.String("name")) {
+		add("--name must be a valid instance name (1..63 characters)")
+	}
+	if cfg.String("key-file") == "" {
+		add("--key-file is required")
+	}
+	apiPort := cfg.Int("api-port")
+	if apiPort < 1 || apiPort > 65535 {
+		add("--api-port must be between 1 and 65535")
+	}
+	if err := target.ValidateBindAddr(cfg.String("api-addr")); err != nil {
+		add("--api-addr must be an IP literal")
+	}
+
+	listen := cfg.Strings("listen")
+	connect := cfg.Strings("connect")
+	switch mode {
+	case "listen":
+		if len(listen) == 0 {
+			add("listen mode needs at least one --listen")
+		}
+		if len(connect) > 0 {
+			add("listen mode must not use --connect")
+		}
+	case "connect":
+		if len(connect) == 0 {
+			add("connect mode needs at least one --connect")
+		}
+		if len(listen) > 0 {
+			add("connect mode must not use --listen")
+		}
+	case "relay":
+		if len(listen) == 0 || len(connect) == 0 {
+			add("relay mode needs both --listen and --connect")
+		}
+	}
+	for _, ep := range append(append([]string{}, listen...), connect...) {
+		if _, _, err := transport.ParseAddr(ep); err != nil {
+			add("endpoint %q must start with tcp:// or udp://", ep)
+		}
+	}
+
+	switch cfg.String("admission") {
+	case "trust-list":
+		if cfg.String("trust-file") == "" {
+			add("trust-list mode needs --trust-file")
+		}
+		if cfg.String("network-key") != "" || cfg.String("network-key-file") != "" {
+			add("trust-list mode must not use a network key")
+		}
+	case "network-key":
+		hasFile := cfg.String("network-key-file") != ""
+		hasValue := cfg.String("network-key") != ""
+		if !hasFile && !hasValue {
+			add("network-key mode needs --network-key-file or TUN_NETWORK_KEY")
+		}
+		if hasFile && hasValue {
+			add("network-key mode accepts either --network-key-file or TUN_NETWORK_KEY, not both")
+		}
+		if cfg.String("trust-file") != "" {
+			add("network-key mode must not use --trust-file")
+		}
+	default:
+		add("--admission must be trust-list or network-key")
+	}
+
+	switch cfg.String("e2e") {
+	case "off", "preferred", "required":
+	default:
+		add("--e2e must be off, preferred or required")
+	}
+	switch cfg.String("name-conflict-policy") {
+	case "incumbent-wins", "tie-break":
+	default:
+		add("--name-conflict-policy must be incumbent-wins or tie-break")
+	}
+	switch cfg.String("map-propagation") {
+	case "network", "owner-only":
+	default:
+		add("--map-propagation must be network or owner-only")
+	}
+	switch cfg.String("pin-names") {
+	case "off", "on", "readonly":
+	default:
+		add("--pin-names must be off, on or readonly")
+	}
+	if cfg.String("pin-names") != "off" && cfg.String("state-dir") == "" {
+		add("--pin-names needs --state-dir")
+	}
+
+	for _, name := range []string{"lsa-refresh", "lsa-ttl", "keepalive", "target-dial-timeout", "file-timeout"} {
+		if d := cfg.Duration(name); d <= 0 {
+			add("--%s must be positive", name)
+		}
+	}
+	if cfg.Duration("drain-timeout") < 0 {
+		add("--drain-timeout must not be negative")
+	}
+	for _, name := range []string{"max-members", "max-hops", "pool-size", "max-mappings", "max-conns-per-mapping", "max-connections", "max-transfers", "transfer-history"} {
+		if v := cfg.Int(name); v <= 0 {
+			add("--%s must be positive", name)
+		}
+	}
+	if cfg.Int("file-max-size") <= 0 {
+		add("--file-max-size must be positive")
+	}
+	if _, err := parseExports(cfg); err != nil {
+		add("%v", err)
+	}
+	if _, err := parseFilePolicy(cfg); err != nil {
+		add("%v", err)
+	}
+	if !isLoopbackAddr(cfg.String("api-addr")) {
+		if cfg.String("api-token") == "" && cfg.String("api-token-file") == "" {
+			add("a non loopback API needs TUN_API_TOKEN or --api-token-file")
+		}
+		if cfg.String("api-tls-cert") == "" || cfg.String("api-tls-key") == "" {
+			add("a non loopback API needs --api-tls-cert and --api-tls-key")
+		}
+	}
+	return problems
+}
+
+func apiConfigFrom(cfg *config.Config, mode, token string) api.Config {
+	return api.Config{
+		Mode:         mode,
+		Admission:    cfg.String("admission"),
+		Version:      Version,
+		BindAddr:     cfg.String("api-addr"),
+		Port:         uint16(cfg.Int("api-port")),
+		Token:        token,
+		RequireToken: cfg.Bool("api-require-token"),
+		TLSCert:      cfg.String("api-tls-cert"),
+		TLSKey:       cfg.String("api-tls-key"),
+	}
+}
+
+func isLoopbackAddr(addr string) bool {
+	ip := net.ParseIP(addr)
+	return ip != nil && ip.IsLoopback()
+}
+
+func parseExports(cfg *config.Config) ([]target.ExportRule, error) {
+	if cfg.Bool("export-all") {
+		return target.ExportAllRules(), nil
+	}
+	specs := cfg.Strings("export")
+	from := cfg.Strings("export-from")
+	return target.ParseExportRules(specs, pairFrom(specs, from))
+}
+
+// pairFrom attaches each --export-from entry to the export it follows. When
+// only one export exists, every source applies to it.
+func pairFrom(specs, from []string) [][]string {
+	out := make([][]string, len(specs))
+	if len(specs) == 0 {
+		return out
+	}
+	if len(from) >= len(specs) {
+		for i := range specs {
+			out[i] = []string{from[i]}
+		}
+		return out
+	}
+	for i := range specs {
+		if i < len(from) {
+			out[i] = []string{from[i]}
+		}
+	}
+	return out
+}
+
+func parseFilePolicy(cfg *config.Config) (file.Policy, error) {
+	var p file.Policy
+	exports := cfg.Strings("file-export")
+	from := cfg.Strings("file-export-from")
+	pairs := pairFrom(exports, from)
+	for i, spec := range exports {
+		rule, err := file.ParseRule(spec, pairs[i])
+		if err != nil {
+			return p, fmt.Errorf("file export %q: %w", spec, err)
+		}
+		p.Exports = append(p.Exports, rule)
+	}
+	for _, spec := range cfg.Strings("file-local-root") {
+		rule, err := file.ParseRule(spec, nil)
+		if err != nil {
+			return p, fmt.Errorf("file local root %q: %w", spec, err)
+		}
+		p.Local = append(p.Local, rule)
+	}
+	return p, nil
+}
+
+func networkCA(cfg *config.Config, env Env) (*identity.NetworkCA, error) {
+	var raw string
+	if path := cfg.String("network-key-file"); path != "" {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		raw = string(b)
+	} else {
+		raw = cfg.String("network-key")
+	}
+	key, err := identity.ParseNetworkKey(raw)
+	if err != nil {
+		return nil, err
+	}
+	return identity.DeriveNetworkCA(key)
+}
+
+func readSecret(cfg *config.Config, fileOpt, valueOpt string) (string, error) {
+	if path := cfg.String(fileOpt); path != "" {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimRight(string(b), "\r\n"), nil
+	}
+	return cfg.String(valueOpt), nil
+}
+
+func advertisedEndpoints(cfg *config.Config) []string {
+	if eps := cfg.Strings("endpoints"); len(eps) > 0 {
+		return eps
+	}
+	return cfg.Strings("listen")
+}
+
+func newLogger(w io.Writer, level string) *slog.Logger {
+	var l slog.Level
+	switch strings.ToLower(level) {
+	case "debug":
+		l = slog.LevelDebug
+	case "warn":
+		l = slog.LevelWarn
+	case "error":
+		l = slog.LevelError
+	default:
+		l = slog.LevelInfo
+	}
+	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: l}))
+}
+
+func printBanner(w io.Writer, cfg *config.Config, id *identity.Identity, mode, admission string,
+	bound []string, apiAddr string, exports []target.ExportRule, fp file.Policy) {
+
+	fmt.Fprintf(w, "tun %s starting\n", Version)
+	fmt.Fprintf(w, "  name:        %s\n", id.Name)
+	fmt.Fprintf(w, "  node_id:     %s\n", id.NodeID)
+	fmt.Fprintf(w, "  fingerprint: %s\n", id.Fingerprint)
+	fmt.Fprintf(w, "  epoch:       %s\n", id.Epoch)
+	fmt.Fprintf(w, "  mode:        %s\n", mode)
+	fmt.Fprintf(w, "  admission:   %s\n", admission)
+	fmt.Fprintf(w, "  listen:      %s\n", strings.Join(bound, ", "))
+	fmt.Fprintf(w, "  connect:     %s\n", strings.Join(cfg.Strings("connect"), ", "))
+	fmt.Fprintf(w, "  api:         http://%s\n", apiAddr)
+	fmt.Fprintf(w, "  forward:     %t\n", cfg.Bool("forward"))
+	fmt.Fprintf(w, "  e2e:         %s\n", cfg.String("e2e"))
+	fmt.Fprintf(w, "  policy:      %s\n", cfg.String("name-conflict-policy"))
+	if len(exports) == 0 {
+		fmt.Fprintln(w, "  exports:     none (WARNING: this instance cannot be a mapping target)")
+	} else {
+		fmt.Fprintf(w, "  exports:     %d rule(s)\n", len(exports))
+		for _, r := range exports {
+			fmt.Fprintf(w, "    %s\n", r.String())
+		}
+	}
+	if len(fp.Exports) == 0 && len(fp.Local) == 0 {
+		fmt.Fprintln(w, "  files:       none (WARNING: file transfers are refused)")
+	} else {
+		fmt.Fprintf(w, "  files:       %d export rule(s), %d local rule(s)\n", len(fp.Exports), len(fp.Local))
+	}
+}
+
+// supervise keeps a --connect endpoint dialled, with full jitter backoff.
+func supervise(ctx context.Context, a *app.App, endpoint string, log *slog.Logger) {
+	backoff := time.Second
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		peer, err := a.Connect(ctx, endpoint)
+		if err != nil {
+			log.Warn("connect failed", "endpoint", endpoint, "error", err, "retry_in", backoff)
+			if !sleepCtx(ctx, jitter(backoff)) {
+				return
+			}
+			if backoff < 60*time.Second {
+				backoff *= 2
+			}
+			continue
+		}
+		upSince := time.Now()
+		id, _ := a.Mesh.Resolve(peer)
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			if !sleepCtx(ctx, 2*time.Second) {
+				return
+			}
+			if id != (wire.NodeID{}) && !a.Mesh.IsNeighbor(id) {
+				break
+			}
+		}
+		if time.Since(upSince) >= 30*time.Second {
+			backoff = time.Second
+		}
+		log.Warn("link lost, reconnecting", "endpoint", endpoint, "peer", peer)
+		if !sleepCtx(ctx, jitter(backoff)) {
+			return
+		}
+	}
+}
+
+func jitter(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	return time.Duration(mathrand.Int64N(int64(d)) + int64(d)/2)
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// ---------------------------------------------------------------- client
+
+type apiClient struct {
+	base  string
+	token string
+	http  *http.Client
+	out   io.Writer
+}
+
+func newAPIClient(env Env, cfg *config.Config) (*apiClient, error) {
+	token, err := readSecret(cfg, "api-token-file", "api-token")
+	if err != nil {
+		return nil, err
+	}
+	base := strings.TrimRight(cfg.String("api"), "/")
+	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+		base = "http://" + base
+	}
+	return &apiClient{
+		base:  base,
+		token: token,
+		http:  &http.Client{Timeout: 60 * time.Second},
+		out:   env.Stdout,
+	}, nil
+}
+
+func (c *apiClient) do(method, path, body string) (int, map[string]any, error) {
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+	req, err := http.NewRequest(method, c.base+path, reader)
+	if err != nil {
+		return 0, nil, err
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	out := map[string]any{}
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &out)
+	}
+	return resp.StatusCode, out, nil
+}
+
+func (c *apiClient) print(v any) {
+	enc := json.NewEncoder(c.out)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(v)
+}
+
+func (c *apiClient) fail(status int, out map[string]any) int {
+	c.print(out)
+	if status == 0 {
+		return ExitError
+	}
+	return ExitError
+}
+
+func runClient(env Env, cmd string, args []string) int {
+	cfg, err := parse(env, args)
+	if err != nil {
+		fmt.Fprintf(env.Stderr, "tun %s: %v\n", cmd, err)
+		return ExitConfig
+	}
+	client, err := newAPIClient(env, cfg)
+	if err != nil {
+		fmt.Fprintf(env.Stderr, "tun %s: %v\n", cmd, err)
+		return ExitConfig
+	}
+
+	switch cmd {
+	case "status":
+		status, out, err := client.do("GET", "/v1/status", "")
+		if err != nil {
+			fmt.Fprintf(env.Stderr, "tun status: %v\n", err)
+			return ExitError
+		}
+		client.print(out)
+		return exitFor(status)
+	case "peers":
+		status, out, err := client.do("GET", "/v1/peers", "")
+		if err != nil {
+			fmt.Fprintf(env.Stderr, "tun peers: %v\n", err)
+			return ExitError
+		}
+		client.print(out)
+		return exitFor(status)
+	case "links":
+		status, out, err := client.do("GET", "/v1/links", "")
+		if err != nil {
+			fmt.Fprintf(env.Stderr, "tun links: %v\n", err)
+			return ExitError
+		}
+		client.print(out)
+		return exitFor(status)
+	case "map":
+		return runMap(env, client, cfg, args)
+	case "files":
+		return runFiles(env, client, cfg, args)
+	}
+	return ExitConfig
+}
+
+func exitFor(status int) int {
+	if status >= 200 && status < 300 {
+		return ExitOK
+	}
+	return ExitError
+}
+
+// positional returns the non flag arguments of a client command.
+func positional(args []string) []string {
+	var out []string
+	for i := 0; i < len(args); i++ {
+		if strings.HasPrefix(args[i], "--") {
+			if !strings.Contains(args[i], "=") && i+1 < len(args) && !strings.HasPrefix(args[i+1], "--") {
+				i++
+			}
+			continue
+		}
+		out = append(out, args[i])
+	}
+	return out
+}
+
+func runMap(env Env, c *apiClient, cfg *config.Config, args []string) int {
+	pos := positional(args)
+	sub := "list"
+	if len(pos) > 0 {
+		sub = pos[0]
+	}
+	switch sub {
+	case "list":
+		scope := cfg.String("scope")
+		if scope == "" {
+			scope = "local"
+		}
+		status, out, err := c.do("GET", "/v1/mappings?scope="+scope, "")
+		if err != nil {
+			fmt.Fprintf(env.Stderr, "tun map list: %v\n", err)
+			return ExitError
+		}
+		c.print(out)
+		return exitFor(status)
+	case "create":
+		body := map[string]any{
+			"target":      cfg.String("target"),
+			"local_port":  cfg.Int("local-port"),
+			"target_port": cfg.Int("target-port"),
+		}
+		if v := cfg.String("bind-addr"); v != "" {
+			body["bind_addr"] = v
+		}
+		if v := cfg.String("target-host"); v != "" {
+			body["target_host"] = v
+		}
+		raw, _ := json.Marshal(body)
+		status, out, err := c.do("POST", "/v1/mappings", string(raw))
+		if err != nil {
+			fmt.Fprintf(env.Stderr, "tun map create: %v\n", err)
+			return ExitError
+		}
+		c.print(out)
+		return exitFor(status)
+	case "delete":
+		if len(pos) < 2 {
+			fmt.Fprintln(env.Stderr, "tun map delete: a mapping id is required")
+			return ExitConfig
+		}
+		status, out, err := c.do("DELETE", "/v1/mappings/"+pos[1], "")
+		if err != nil {
+			fmt.Fprintf(env.Stderr, "tun map delete: %v\n", err)
+			return ExitError
+		}
+		c.print(out)
+		return exitFor(status)
+	default:
+		fmt.Fprintf(env.Stderr, "tun map: unknown subcommand %q\n", sub)
+		return ExitConfig
+	}
+}
+
+func runFiles(env Env, c *apiClient, cfg *config.Config, args []string) int {
+	pos := positional(args)
+	sub := "list"
+	if len(pos) > 0 {
+		sub = pos[0]
+	}
+	switch sub {
+	case "push", "pull":
+		body := map[string]any{
+			"target":      cfg.String("target"),
+			"target_path": cfg.String("target-path"),
+			"local_path":  cfg.String("local-path"),
+		}
+		if v := cfg.String("rate-limit"); v != "" {
+			body["rate_limit"] = v
+		}
+		if cfg.Bool("resume") {
+			body["resume"] = true
+		}
+		raw, _ := json.Marshal(body)
+		path := "/v1/files/" + sub
+		if !cfg.Bool("wait") {
+			path += "?wait=false"
+		}
+		status, out, err := c.do("POST", path, string(raw))
+		if err != nil {
+			fmt.Fprintf(env.Stderr, "tun files %s: %v\n", sub, err)
+			return ExitError
+		}
+		c.print(out)
+		return exitFor(status)
+	case "list":
+		status, out, err := c.do("GET", "/v1/files/transfers", "")
+		if err != nil {
+			fmt.Fprintf(env.Stderr, "tun files list: %v\n", err)
+			return ExitError
+		}
+		c.print(out)
+		return exitFor(status)
+	case "get", "pause", "cancel":
+		if len(pos) < 2 {
+			fmt.Fprintf(env.Stderr, "tun files %s: a transfer id is required\n", sub)
+			return ExitConfig
+		}
+		id := pos[1]
+		var method, path string
+		switch sub {
+		case "get":
+			method, path = "GET", "/v1/files/transfers/"+id
+		case "pause":
+			method, path = "POST", "/v1/files/transfers/"+id+"/pause"
+		case "cancel":
+			method, path = "DELETE", "/v1/files/transfers/"+id
+		}
+		status, out, err := c.do(method, path, "")
+		if err != nil {
+			fmt.Fprintf(env.Stderr, "tun files %s: %v\n", sub, err)
+			return ExitError
+		}
+		c.print(out)
+		return exitFor(status)
+	default:
+		fmt.Fprintf(env.Stderr, "tun files: unknown subcommand %q\n", sub)
+		return ExitConfig
+	}
+}
+
+func runDoctor(env Env, args []string) int {
+	cfg, err := parse(env, args)
+	if err != nil {
+		fmt.Fprintf(env.Stderr, "tun doctor: %v\n", err)
+		return ExitConfig
+	}
+	report := map[string]any{
+		"version":   Version,
+		"admission": cfg.String("admission"),
+		"e2e":       cfg.String("e2e"),
+		"api_addr":  cfg.String("api-addr"),
+		"api_port":  cfg.Int("api-port"),
+	}
+	if path := cfg.String("key-file"); path != "" {
+		if id, _, err := identity.LoadKeyFile(path, cfg.Bool("allow-insecure-key-perms")); err == nil {
+			report["identity"] = map[string]string{
+				"name":        id.Name,
+				"node_id":     id.NodeID.String(),
+				"fingerprint": id.Fingerprint,
+			}
+		} else {
+			report["identity_error"] = err.Error()
+		}
+	}
+	enc := json.NewEncoder(env.Stdout)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(report)
+	return ExitOK
+}
