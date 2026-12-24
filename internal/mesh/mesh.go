@@ -1522,8 +1522,10 @@ func (m *Mesh) markRoutesDirty() {
 		return
 	}
 	m.routeDirty = true
+	// Read the loop owned timestamp before leaving the event loop.
+	delay := 100*time.Millisecond - m.now().Sub(m.lastRouteCalc)
 	go func() {
-		if delay := 100*time.Millisecond - m.now().Sub(m.lastRouteCalc); delay > 0 {
+		if delay > 0 {
 			time.Sleep(delay)
 		}
 		m.do(func() {
