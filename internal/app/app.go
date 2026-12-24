@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"tun/internal/file"
 	"tun/internal/identity"
 	"tun/internal/mapping"
 	"tun/internal/mesh"
@@ -55,8 +56,13 @@ type Config struct {
 	Pins       *identity.PinStore
 	OwnCertDER []byte
 
-	// FileHandler serves file transfer OPENs; nil disables file transfers.
-	FileHandler proxy.FileHandler
+	// File transfer configuration; zero values disable file transfers.
+	FilePolicy       file.Policy
+	FileMaxSize      uint64
+	FileMaxTransfers int
+	FileMaxRate      uint64
+	FileTimeout      time.Duration
+	FileHistory      int
 }
 
 // App is a wired instance.
@@ -66,6 +72,7 @@ type App struct {
 	Proxy    *proxy.Handler
 	Mappings *mapping.Manager
 	Dialer   *target.Dialer
+	Files    *file.Manager
 
 	cfg      Config
 	carriers map[string]transport.Carrier
@@ -121,6 +128,22 @@ func New(cfg Config) (*App, error) {
 		AllowMetadata: cfg.AllowMetadata,
 	}, cfg.TargetDialTimeout, cfg.Logger, cfg.Metrics)
 
+	if len(cfg.FilePolicy.Exports) > 0 || len(cfg.FilePolicy.Local) > 0 {
+		a.Files = file.New(file.Config{
+			Self:         cfg.Identity,
+			Mesh:         a.Mesh,
+			Policy:       cfg.FilePolicy,
+			MaxSize:      cfg.FileMaxSize,
+			MaxTransfers: cfg.FileMaxTransfers,
+			MaxRate:      cfg.FileMaxRate,
+			Timeout:      cfg.FileTimeout,
+			History:      cfg.FileHistory,
+			Logger:       cfg.Logger,
+			Metrics:      cfg.Metrics,
+		})
+		a.Mesh.SetFileDiscardHandler(a.Files.OnFileDiscard)
+	}
+
 	a.Proxy = proxy.New(proxy.Config{
 		Identity:    cfg.Identity,
 		Mesh:        a.Mesh,
@@ -129,7 +152,7 @@ func New(cfg Config) (*App, error) {
 		E2E:         cfg.E2E,
 		Logger:      cfg.Logger,
 		Metrics:     cfg.Metrics,
-		FileHandler: cfg.FileHandler,
+		FileHandler: fileHandler(a.Files),
 	})
 
 	a.Mappings = mapping.New(mapping.Config{
@@ -173,6 +196,13 @@ func New(cfg Config) (*App, error) {
 	a.carriers["udp"] = transport.NewQUICCarrier(tcfg)
 
 	return a, nil
+}
+
+func fileHandler(m *file.Manager) proxy.FileHandler {
+	if m == nil {
+		return nil
+	}
+	return m
 }
 
 // Start launches the mesh and the mapping state loop.
@@ -235,6 +265,9 @@ func (a *App) Close() {
 			_ = ln.Close()
 		}
 		a.Mappings.Stop()
+		if a.Files != nil {
+			a.Files.Close()
+		}
 		a.Mesh.Stop()
 	})
 }

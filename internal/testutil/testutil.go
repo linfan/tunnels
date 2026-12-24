@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"tun/internal/app"
+	"tun/internal/file"
 	"tun/internal/identity"
 	"tun/internal/obs"
 	"tun/internal/target"
@@ -32,6 +33,11 @@ type NodeOptions struct {
 	Identity        *identity.Identity
 	OwnCertDER      []byte
 	Extra           func(*app.Config)
+
+	FileExports    []string
+	FileExportFrom []string
+	FileLocal      []string
+	FileMaxRate    uint64
 }
 
 // Node is a running test instance.
@@ -114,6 +120,26 @@ func (c *Cluster) Node(name string, opts NodeOptions) *Node {
 		c.T.Fatal(err)
 	}
 
+	filePolicy := file.Policy{}
+	for i, spec := range opts.FileExports {
+		var from []string
+		if i < len(opts.FileExportFrom) {
+			from = []string{opts.FileExportFrom[i]}
+		}
+		rule, err := file.ParseRule(spec, from)
+		if err != nil {
+			c.T.Fatal(err)
+		}
+		filePolicy.Exports = append(filePolicy.Exports, rule)
+	}
+	for _, spec := range opts.FileLocal {
+		rule, err := file.ParseRule(spec, nil)
+		if err != nil {
+			c.T.Fatal(err)
+		}
+		filePolicy.Local = append(filePolicy.Local, rule)
+	}
+
 	cfg := app.Config{
 		Identity:           id,
 		Auth:               c.auth,
@@ -135,6 +161,11 @@ func (c *Cluster) Node(name string, opts NodeOptions) *Node {
 		LSARefresh:         time.Second,
 		LSATTL:             5 * time.Second,
 		OwnCertDER:         opts.OwnCertDER,
+		FilePolicy:         filePolicy,
+		FileMaxRate:        opts.FileMaxRate,
+		FileMaxTransfers:   4,
+		FileTimeout:        10 * time.Second,
+		FileHistory:        16,
 	}
 	if c.ca != nil && cfg.OwnCertDER == nil {
 		der, err := c.ca.IssueLeaf(id)
