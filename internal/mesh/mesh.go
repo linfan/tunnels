@@ -243,6 +243,7 @@ type Mesh struct {
 	routeDirty    bool
 	lastRouteCalc time.Time
 	fileDiscard   func(wire.FileDiscard)
+	observer      LinkObserver
 }
 
 // New creates a mesh.
@@ -397,6 +398,34 @@ func (m *Mesh) OnLinkClosed(l transport.Link, err error) {
 	m.do(func() { m.handleLinkClosed(l, err) })
 }
 
+// LinkObserver is notified when links become usable or go away.
+type LinkObserver interface {
+	OnLinkEstablished(l transport.Link)
+	OnLinkClosed(l transport.Link)
+}
+
+// SetLinkObserver installs the data plane link observer. Links that are
+// already established are delivered immediately.
+func (m *Mesh) SetLinkObserver(o LinkObserver) {
+	m.do(func() {
+		m.observer = o
+		if o == nil {
+			return
+		}
+		for e := range m.links {
+			if e.established && !e.closing {
+				o.OnLinkEstablished(e.link)
+			}
+		}
+	})
+}
+
+// SetLocalMaps installs the owner mapping set used for maps_digest. It must be
+// called before Start.
+func (m *Mesh) SetLocalMaps(fn func() []MapRecord) {
+	m.cfg.LocalMaps = fn
+}
+
 // SetFileDiscardHandler installs the handler for file_discard control messages.
 func (m *Mesh) SetFileDiscardHandler(fn func(wire.FileDiscard)) {
 	m.do(func() { m.fileDiscard = fn })
@@ -462,6 +491,9 @@ func (m *Mesh) handleLinkClosed(l transport.Link, err error) {
 		delete(m.neighbors, entry.peerID)
 	}
 	wasEstablished := entry.established
+	if m.observer != nil && wasEstablished {
+		m.observer.OnLinkClosed(l)
+	}
 	m.emit(Event{Type: "link_down", Name: entry.peer.Name, NodeID: entry.peerID.String(), Data: map[string]any{"error": errString(err)}})
 	if wasEstablished {
 		m.issueOwnLSA("link down")
@@ -813,6 +845,9 @@ func (m *Mesh) adjudicate(entry *linkEntry) {
 	entry.established = true
 	m.neighbors[entry.peerID] = append(m.neighbors[entry.peerID], entry)
 	entry.link.SetEstablished()
+	if m.observer != nil {
+		m.observer.OnLinkEstablished(entry.link)
+	}
 
 	for _, id := range evict {
 		m.evictMember(id, self.NodeID, reason)

@@ -338,6 +338,43 @@ func (m *Mesh) Maps() []MapRecord {
 	return out
 }
 
+// OwnedMap is a mapping record together with its owner.
+type OwnedMap struct {
+	Record       MapRecord
+	OwnerNodeID  wire.NodeID
+	OwnerName    string
+	OwnerState   string
+	OwnerIsLocal bool
+}
+
+// MapsWithOwner returns every known mapping record with owner information.
+func (m *Mesh) MapsWithOwner() []OwnedMap {
+	var out []OwnedMap
+	m.query(func() {
+		for id, o := range m.origins {
+			name := ""
+			state := "online"
+			if o.lsa != nil {
+				name = o.lsa.Name
+			}
+			if mem, ok := m.members[id]; ok {
+				state = mem.State
+			}
+			for _, rec := range o.mapRecords() {
+				out = append(out, OwnedMap{
+					Record:       rec,
+					OwnerNodeID:  id,
+					OwnerName:    name,
+					OwnerState:   state,
+					OwnerIsLocal: id == m.cfg.Identity.NodeID,
+				})
+			}
+		}
+	})
+	sort.Slice(out, func(i, j int) bool { return out[i].Record.ID < out[j].Record.ID })
+	return out
+}
+
 // MapsByOwner returns the mapping records of one owner.
 func (m *Mesh) MapsByOwner(id wire.NodeID) []MapRecord {
 	var out []MapRecord
@@ -429,6 +466,49 @@ func (m *Mesh) Stale() bool {
 func (m *Mesh) Self() Member {
 	mem, _ := m.MemberByID(m.cfg.Identity.NodeID)
 	return mem
+}
+
+// LinkInfo describes one established link.
+type LinkInfo struct {
+	Peer      string    `json:"peer"`
+	NodeID    string    `json:"node_id"`
+	Carrier   string    `json:"carrier"`
+	Addr      string    `json:"addr"`
+	State     string    `json:"state"`
+	RTTMicros int64     `json:"rtt_micros"`
+	BytesIn   uint64    `json:"bytes_in"`
+	BytesOut  uint64    `json:"bytes_out"`
+	Streams   int       `json:"streams"`
+	Sessions  int       `json:"sessions"`
+	Since     time.Time `json:"since"`
+}
+
+// LinkInfos returns every established link.
+func (m *Mesh) LinkInfos() []LinkInfo {
+	var out []LinkInfo
+	m.query(func() {
+		for e := range m.links {
+			if !e.established || e.closing {
+				continue
+			}
+			st := e.link.Stats()
+			out = append(out, LinkInfo{
+				Peer:      e.peer.Name,
+				NodeID:    e.peerID.String(),
+				Carrier:   e.link.Carrier(),
+				Addr:      e.peer.Addr,
+				State:     st.State.String(),
+				RTTMicros: st.RTTMicros,
+				BytesIn:   st.BytesIn,
+				BytesOut:  st.BytesOut,
+				Streams:   st.StreamsOpen,
+				Sessions:  st.Sessions,
+				Since:     st.Since,
+			})
+		}
+	})
+	sort.Slice(out, func(i, j int) bool { return out[i].Peer < out[j].Peer })
+	return out
 }
 
 // Disconnect closes every link to a neighbour.

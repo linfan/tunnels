@@ -6,9 +6,12 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
+	"strconv"
 	"sync"
 	"time"
 
+	"tun/internal/api"
 	"tun/internal/file"
 	"tun/internal/identity"
 	"tun/internal/mapping"
@@ -73,14 +76,16 @@ type App struct {
 	Mappings *mapping.Manager
 	Dialer   *target.Dialer
 	Files    *file.Manager
+	API      *api.Server
 
 	cfg      Config
 	carriers map[string]transport.Carrier
 
-	mu        sync.Mutex
-	listeners []transport.LinkListener
-	closed    bool
-	closeOnce sync.Once
+	mu           sync.Mutex
+	listeners    []transport.LinkListener
+	apiListeners []net.Listener
+	closed       bool
+	closeOnce    sync.Once
 }
 
 // New wires an instance.
@@ -205,6 +210,40 @@ func fileHandler(m *file.Manager) proxy.FileHandler {
 	return m
 }
 
+// StartAPI binds the HTTP API and starts serving it. It returns the bound
+// address.
+func (a *App) StartAPI(ctx context.Context, cfg api.Config) (string, error) {
+	cfg.Self = a.cfg.Identity
+	cfg.Mode = a.cfg.Mode
+	cfg.Mesh = a.Mesh
+	cfg.Mappings = a.Mappings
+	cfg.Files = a.Files
+	if cfg.Admission == "" {
+		cfg.Admission = string(a.cfg.Auth.Mode)
+	}
+	if cfg.StartedAt.IsZero() {
+		cfg.StartedAt = time.Now()
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort(cfg.BindAddr, strconv.Itoa(int(cfg.Port))))
+	if err != nil {
+		return "", err
+	}
+	if cfg.Port == 0 {
+		cfg.Port = uint16(ln.Addr().(*net.TCPAddr).Port)
+	}
+	srv, err := api.New(cfg)
+	if err != nil {
+		ln.Close()
+		return "", err
+	}
+	a.API = srv
+	go func() { _ = srv.Serve(ctx, ln) }()
+	a.mu.Lock()
+	a.apiListeners = append(a.apiListeners, ln)
+	a.mu.Unlock()
+	return ln.Addr().String(), nil
+}
+
 // Start launches the mesh and the mapping state loop.
 func (a *App) Start(ctx context.Context) error {
 	if err := a.Mesh.Start(ctx); err != nil {
@@ -262,6 +301,9 @@ func (a *App) Close() {
 		a.listeners = nil
 		a.mu.Unlock()
 		for _, ln := range listeners {
+			_ = ln.Close()
+		}
+		for _, ln := range a.apiListeners {
 			_ = ln.Close()
 		}
 		a.Mappings.Stop()
