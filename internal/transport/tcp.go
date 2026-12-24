@@ -186,7 +186,7 @@ func (c *tcpCarrier) Dial(ctx context.Context, addr string) (Link, error) {
 			break
 		}
 		if link == nil {
-			link = newLink(c.cfg, peerInfoFrom(hs.hello, addr, "tcp"), "tcp")
+			link = newLink(c.cfg, peerInfoFrom(hs.hello, addr, "tcp", hs.peerID), "tcp")
 		}
 		link.addSession(sess, pending)
 	}
@@ -305,7 +305,7 @@ func (l *tcpListener) handle(ctx context.Context, raw net.Conn) {
 	}
 	created := false
 	if !exists {
-		link = newLink(l.cfg, peerInfoFrom(hs.hello, raw.RemoteAddr().String(), "tcp"), "tcp")
+		link = newLink(l.cfg, peerInfoFrom(hs.hello, raw.RemoteAddr().String(), "tcp", hs.peerID), "tcp")
 		l.links[key] = link
 		created = true
 	}

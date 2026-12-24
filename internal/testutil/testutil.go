@@ -224,7 +224,7 @@ func (n *Node) Connect(t *testing.T, endpoint string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := n.App.Connect(ctx, endpoint); err != nil {
+	if _, err := n.App.Connect(ctx, endpoint); err != nil {
 		t.Fatalf("%s connect %s: %v", n.Name, endpoint, err)
 	}
 }

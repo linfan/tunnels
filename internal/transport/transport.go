@@ -5,6 +5,7 @@ package transport
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"io"
 	"log/slog"
@@ -49,6 +50,7 @@ func (s LinkState) String() string {
 // PeerInfo describes the authenticated peer of a link.
 type PeerInfo struct {
 	Name                string
+	Pub                 ed25519.PublicKey
 	NodeID              wire.NodeID
 	Fingerprint         string
 	Epoch               string
@@ -61,6 +63,7 @@ type PeerInfo struct {
 	ConnWindow          uint32
 	Agent               string
 	StartedAt           time.Time
+	Isolated            bool
 }
 
 // HasFeature reports whether the peer declared a feature.

@@ -19,8 +19,9 @@ type controlIO interface {
 
 // handshakeResult carries what the handshake learned about the peer.
 type handshakeResult struct {
-	hello *wire.Hello
-	ack   *wire.HelloAck
+	hello  *wire.Hello
+	ack    *wire.HelloAck
+	peerID *identity.PeerIdentity
 }
 
 // handshake performs the HELLO / HELLO_ACK exchange (03 §2). Both sides send
@@ -88,7 +89,7 @@ func handshake(io controlIO, cfg *Config, peerID *identity.PeerIdentity, isolate
 	if !ackHasFeatures(peerAck.Features) {
 		return nil, wire.NewError(wire.CodeBadHello, "peer hello_ack lacks required features")
 	}
-	return &handshakeResult{hello: &peer, ack: &peerAck}, nil
+	return &handshakeResult{hello: &peer, ack: &peerAck, peerID: peerID}, nil
 }
 
 func ackHasFeatures(features []string) bool {
@@ -242,12 +243,12 @@ func tlsPeerIdentity(cs tls.ConnectionState) (*identity.PeerIdentity, error) {
 	return identity.PeerFromState(cs)
 }
 
-func peerInfoFrom(hello *wire.Hello, addr, carrier string) PeerInfo {
+func peerInfoFrom(hello *wire.Hello, addr, carrier string, peerID *identity.PeerIdentity) PeerInfo {
 	id, err := wire.ParseNodeID(hello.NodeID)
 	if err != nil {
 		id = wire.NodeID{}
 	}
-	return PeerInfo{
+	info := PeerInfo{
 		Name:                hello.Name,
 		NodeID:              id,
 		Fingerprint:         hello.Fingerprint,
@@ -261,7 +262,12 @@ func peerInfoFrom(hello *wire.Hello, addr, carrier string) PeerInfo {
 		ConnWindow:          hello.ConnWindow,
 		Agent:               hello.Agent,
 		StartedAt:           hello.StartedAt,
+		Isolated:            hello.Isolated,
 	}
+	if peerID != nil {
+		info.Pub = peerID.Pub
+	}
+	return info
 }
 
 var _ = fmt.Sprintf

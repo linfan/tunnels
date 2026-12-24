@@ -626,7 +626,7 @@ func (c *quicCarrier) Dial(ctx context.Context, addr string) (Link, error) {
 		_ = sess.close(wire.CodeAuthFailed, "handshake failed")
 		return nil, err
 	}
-	link := newLink(c.cfg, peerInfoFrom(hs.hello, addr, "udp"), "udp")
+	link := newLink(c.cfg, peerInfoFrom(hs.hello, addr, "udp", hs.peerID), "udp")
 	link.addSession(sess, nil)
 	c.cfg.Handshaker.OnLink(link)
 	return link, nil
@@ -705,7 +705,7 @@ func (l *quicListener) handle(ctx context.Context, conn *quic.Conn) {
 		_ = sess.close(wire.CodeAuthFailed, "handshake failed")
 		return
 	}
-	link := newLink(l.cfg, peerInfoFrom(hs.hello, conn.RemoteAddr().String(), "udp"), "udp")
+	link := newLink(l.cfg, peerInfoFrom(hs.hello, conn.RemoteAddr().String(), "udp", hs.peerID), "udp")
 	link.addSession(sess, nil)
 	l.cfg.Handshaker.OnLink(link)
 }

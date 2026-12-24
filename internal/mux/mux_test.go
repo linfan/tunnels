@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -391,9 +392,11 @@ func TestPingPong(t *testing.T) {
 	}
 }
 
-func TestGoaway(t *testing.T) {
+func TestGoawayDrainsInsteadOfTearingDown(t *testing.T) {
 	p := newPair(t, true, nil)
-	if err := p.a.Close(wire.CodeGoaway, "shutting down"); err != nil {
+	st, srv := p.openPair(t, []byte("existing"))
+
+	if err := p.a.SendGoaway(wire.CodeGoaway, "shutting down"); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -404,13 +407,41 @@ func TestGoaway(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("no GOAWAY received")
 	}
+
+	// GOAWAY starts a drain: existing streams keep flowing.
+	if _, err := st.Write([]byte("still flowing")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, len("still flowing"))
+	if _, err := io.ReadFull(srv, buf); err != nil {
+		t.Fatalf("existing stream must survive GOAWAY: %v", err)
+	}
+	if string(buf) != "still flowing" {
+		t.Fatal("payload mismatch")
+	}
+
+	// New streams are refused per stream and the link survives.
+	p.writeRaw(frameBytes(wire.FrameOpen, 0, 99, []byte("x")))
+	time.Sleep(100 * time.Millisecond)
+	if n := p.acceptedCount(); n != 0 {
+		t.Fatalf("no stream may be accepted after GOAWAY, got %d", n)
+	}
+	select {
+	case <-p.b.Done():
+		t.Fatal("link must survive until the owner tears it down")
+	default:
+	}
+}
+
+func TestCloseTearsDownPeer(t *testing.T) {
+	p := newPair(t, true, nil)
+	if err := p.a.Close(wire.CodeGoaway, "shutting down"); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case <-p.b.Done():
 	case <-time.After(2 * time.Second):
-		t.Fatal("peer session did not stop")
-	}
-	if wire.CodeOf(p.b.Err()) != wire.CodeGoaway {
-		t.Fatalf("peer error = %v", p.b.Err())
+		t.Fatal("peer session did not stop after the owner closed the link")
 	}
 }
 
@@ -713,7 +744,7 @@ func TestConcurrentStreams(t *testing.T) {
 			defer cancel()
 			st, err := p.a.Open(ctx, []byte{byte(i)})
 			if err != nil {
-				errs <- err
+				errs <- fmt.Errorf("open: %w (a=%v b=%v)", err, p.a.Err(), p.b.Err())
 				return
 			}
 			srv := p.acceptServer(t, st.ID())

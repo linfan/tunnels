@@ -278,18 +278,21 @@ func (a *App) Listen(ctx context.Context, endpoint string) (string, error) {
 	return scheme + "://" + ln.Addr(), nil
 }
 
-// Connect dials a tunnel endpoint once.
-func (a *App) Connect(ctx context.Context, endpoint string) error {
+// Connect dials a tunnel endpoint once and returns the peer instance name.
+func (a *App) Connect(ctx context.Context, endpoint string) (string, error) {
 	scheme, addr, err := transport.ParseAddr(endpoint)
 	if err != nil {
-		return err
+		return "", err
 	}
 	carrier, ok := a.carriers[scheme]
 	if !ok {
-		return errors.New("app: unknown carrier " + scheme)
+		return "", errors.New("app: unknown carrier " + scheme)
 	}
-	_, err = carrier.Dial(ctx, addr)
-	return err
+	link, err := carrier.Dial(ctx, addr)
+	if err != nil {
+		return "", err
+	}
+	return link.Peer().Name, nil
 }
 
 // Close stops the instance.

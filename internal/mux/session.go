@@ -262,6 +262,15 @@ func (s *Session) flushPriority(timeout time.Duration) {
 	}
 }
 
+// SendGoaway sends GOAWAY without tearing the session down, so that existing
+// streams can drain.
+func (s *Session) SendGoaway(code uint32, msg string) error {
+	s.mu.Lock()
+	s.ready = false
+	s.mu.Unlock()
+	return s.sendPriority(wire.NewGoaway(code, msg))
+}
+
 // Close sends GOAWAY and tears the session down.
 func (s *Session) Close(code uint32, msg string) error {
 	if err := s.sendPriority(wire.NewGoaway(code, msg)); err != nil {
@@ -534,11 +543,16 @@ func (s *Session) dispatch(f *wire.Frame) error {
 		if err != nil {
 			return err
 		}
+		// GOAWAY starts a drain: no new streams, existing streams keep running
+		// until the owner tears the session down.
+		s.mu.Lock()
+		s.ready = false
+		s.mu.Unlock()
 		select {
 		case s.goawayCh <- GoawayInfo{Code: code, Msg: msg}:
 		default:
 		}
-		return wire.NewError(code, "peer sent GOAWAY: %s", msg)
+		return nil
 	case wire.FrameConnWindow:
 		inc, err := wire.WindowIncrement(f.Payload)
 		if err != nil {
