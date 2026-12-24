@@ -922,9 +922,11 @@ func (m *Manager) ServeTarget(ctx context.Context, st transport.Stream, req *wir
 	}
 }
 
+// refuse answers a file OPEN with an error and half closes the stream so the
+// initiator can always read the reason.
 func (m *Manager) refuse(st transport.Stream, code uint32, msg string) error {
 	_ = st.RespondOpen(&wire.OpenAck{Code: code, Msg: msg})
-	_ = st.Reset(code, msg)
+	_ = st.CloseWrite()
 	return wire.NewError(code, "%s", msg)
 }
 

@@ -117,14 +117,14 @@ func TestRecordRejectsMalformed(t *testing.T) {
 
 func TestParseRateLimit(t *testing.T) {
 	cases := map[string]uint64{
-		"":         0,
-		"0":        0,
-		"1048576":  1 << 20,
-		"1MiB/s":   1 << 20,
-		"512KiB":   512 << 10,
-		"2MiB/s":   2 << 20,
-		"1MB":      1 << 20,
-		"100B/s":   100,
+		"":        0,
+		"0":       0,
+		"1048576": 1 << 20,
+		"1MiB/s":  1 << 20,
+		"512KiB":  512 << 10,
+		"2MiB/s":  2 << 20,
+		"1MB":     1 << 20,
+		"100B/s":  100,
 	}
 	for in, want := range cases {
 		got, err := ParseRateLimit(in)

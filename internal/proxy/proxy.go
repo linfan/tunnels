@@ -407,9 +407,12 @@ func (h *Handler) handleIncoming(ctx context.Context, l transport.Link, st trans
 	h.serveRelay(ctx, st, req, pos)
 }
 
+// reject answers an OPEN with an error and half closes the stream. A reset
+// here could race the acknowledgement on carriers that discard buffered data
+// on reset, hiding the real reason from the opener.
 func (h *Handler) reject(st transport.Stream, code uint32, msg string) {
 	_ = st.RespondOpen(&wire.OpenAck{Code: code, Msg: msg})
-	_ = st.Reset(code, msg)
+	_ = st.CloseWrite()
 }
 
 // serveRelay forwards an OPEN downstream and splices the two streams.
@@ -437,15 +440,19 @@ func (h *Handler) serveRelay(ctx context.Context, up transport.Stream, req *wire
 	down, err := link.Open(openCtx, up.Payload())
 	if err != nil {
 		code := wire.CodeOf(err)
+		h.cfg.Logger.Warn("relay downstream open failed",
+			"next", next.String(), "code", code, "error", err)
 		_ = up.RespondOpen(&wire.OpenAck{Code: code, Msg: err.Error() + " via " + h.cfg.Identity.Name})
-		_ = up.Reset(code, "downstream open failed")
+		_ = up.CloseWrite()
 		return
 	}
 	if err := up.RespondOpen(&wire.OpenAck{Code: wire.CodeOK, InitialWindow: h.cfg.InitialWindow}); err != nil {
 		_ = down.Reset(wire.CodeLinkDown, "upstream ack failed")
 		return
 	}
-	_, _, _ = bridge(up, down)
+	if _, _, err := bridge(up, down); err != nil {
+		h.cfg.Logger.Warn("relay bridge failed", "next", next.String(), "error", err)
+	}
 	_ = up.Close()
 	_ = down.Close()
 }
@@ -504,11 +511,8 @@ func (h *Handler) serveTarget(ctx context.Context, st transport.Stream, req *wir
 			h.reject(st, wire.CodeFileUnsupported, "file transfers are not enabled")
 			return
 		}
-		if err := h.cfg.FileHandler.ServeTarget(ctx, st, req, sourceMem.Name); err != nil {
-			code := wire.CodeOf(err)
-			_ = st.RespondOpen(&wire.OpenAck{Code: code, Msg: err.Error()})
-			_ = st.Reset(code, "file transfer refused")
-		}
+		// The file handler answers the OPEN and owns the stream lifecycle.
+		_ = h.cfg.FileHandler.ServeTarget(ctx, st, req, sourceMem.Name)
 		return
 	}
 
@@ -637,8 +641,8 @@ func bridge(a, b side) (aToB, bToA int64, err error) {
 		atomic.AddInt64(counter, n)
 		if cerr != nil {
 			record(cerr)
-			// A hard error must be visible on the other side.
-			_ = dst.Reset(wire.CodeLinkDown, "peer error")
+			// A hard error must be visible on the other side, with its own code.
+			_ = dst.Reset(resetCode(cerr), "peer error")
 			return
 		}
 		_ = dst.CloseWrite()
@@ -653,8 +657,21 @@ func bridge(a, b side) (aToB, bToA int64, err error) {
 	err = firstErr
 	mu.Unlock()
 	if err != nil {
-		_ = a.Reset(wire.CodeLinkDown, "bridge error")
-		_ = b.Reset(wire.CodeLinkDown, "bridge error")
+		code := resetCode(err)
+		_ = a.Reset(code, "bridge error")
+		_ = b.Reset(code, "bridge error")
 	}
 	return aToB, bToA, err
+}
+
+// resetCode keeps the original protocol code so a relay never masks a
+// downstream failure as a generic link error.
+func resetCode(err error) uint32 {
+	code := wire.CodeOf(err)
+	switch code {
+	case wire.CodeOK, wire.CodeInternal:
+		return wire.CodeLinkDown
+	default:
+		return code
+	}
 }
