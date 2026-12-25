@@ -376,30 +376,60 @@ func (m *Manager) start(ctx context.Context, req Request, mode uint8) (*Transfer
 	var mtimeNs uint64
 	var srcFile *os.File
 	if mode == wire.FileModePush {
-		info, err := os.Stat(req.LocalPath)
+		// The source is resolved and opened once, so the bytes that are read
+		// are the ones the rules authorised.
+		resolved, err := ResolveFor(req.LocalPath, false)
 		if err != nil {
 			return nil, apiErr(404, "file_not_found", "local file does not exist")
 		}
+		if !m.cfg.Policy.AuthorizeLocal(resolved, false) {
+			return nil, apiErr(403, "file_local_not_allowed", "the local path is not authorised")
+		}
+		f, err := OpenNoFollow(resolved, os.O_RDONLY, 0)
+		if err != nil {
+			return nil, apiErr(404, "file_not_found", "local file does not exist")
+		}
+		info, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return nil, apiErr(404, "file_not_found", "local file does not exist")
+		}
 		if !info.Mode().IsRegular() {
+			f.Close()
 			return nil, apiErr(409, "file_not_regular", "the local path is not a regular file")
 		}
 		if uint64(info.Size()) > m.cfg.MaxSize {
+			f.Close()
 			return nil, apiErr(413, "file_too_large", "the file exceeds the maximum size")
 		}
+		srcFile = f
 		size = uint64(info.Size())
 		mtimeNs = uint64(info.ModTime().UnixNano())
 		key = wire.FileTransferKey(mode, self.NodeID, targetID, req.LocalPath, req.TargetPath)
 	} else {
+		// A local write: the parent must resolve inside the rules. A missing
+		// parent is left to the receiver, which reports the exact reason.
+		if resolved, err := ResolveFor(req.LocalPath, true); err == nil {
+			if !m.cfg.Policy.AuthorizeLocal(resolved, true) {
+				return nil, apiErr(403, "file_local_not_allowed", "the local path is not authorised")
+			}
+		}
 		key = wire.FileTransferKey(mode, targetID, self.NodeID, req.TargetPath, req.LocalPath)
 	}
 
 	if !m.acquireSlot(req.LocalPath) {
+		if srcFile != nil {
+			srcFile.Close()
+		}
 		return nil, apiErr(429, "file_limit", "too many concurrent transfers")
 	}
 
 	t := m.register(mode, req, targetID, key, size, rate)
 	if t == nil {
 		m.releaseSlot(req.LocalPath)
+		if srcFile != nil {
+			srcFile.Close()
+		}
 		return nil, apiErr(429, "file_limit", "the transfer history is full")
 	}
 
@@ -410,6 +440,9 @@ func (m *Manager) start(ctx context.Context, req Request, mode uint8) (*Transfer
 
 	run := func() {
 		defer m.releaseSlot(req.LocalPath)
+		if srcFile != nil {
+			defer srcFile.Close()
+		}
 		err := m.runInitiator(runCtx, t, req, mode, path, targetID, key, size, mtimeNs, rate, srcFile)
 		m.finish(t, err)
 	}
@@ -675,12 +708,10 @@ func (m *Manager) runInitiator(ctx context.Context, t *entry, req Request, mode 
 	}
 
 	if mode == wire.FileModePush {
-		f, err := os.Open(req.LocalPath)
-		if err != nil {
-			_ = st.Reset(wire.CodeFileNotFound, "cannot open the local file")
+		f := srcFile
+		if f == nil {
 			return wire.NewError(wire.CodeFileNotFound, "cannot open the local file")
 		}
-		defer f.Close()
 		hdr := Header{
 			Size:        size,
 			MtimeNs:     mtimeNs,
@@ -1016,14 +1047,18 @@ func (m *Manager) ServeTarget(ctx context.Context, st transport.Stream, req *wir
 	if err := ValidatePath(fr.Path); err != nil {
 		return m.refuse(st, wire.CodeFilePathInvalid, "invalid path")
 	}
-	if !m.cfg.Policy.AuthorizeRemote(fr.Path, fr.Mode == wire.FileModePush, sourceName) {
+	needWrite := fr.Mode == wire.FileModePush
+	if !m.cfg.Policy.AuthorizeRemote(fr.Path, needWrite, sourceName) {
 		return m.refuse(st, wire.CodeFileNotExported, "path is not exported for this source")
 	}
-	resolved, err := ResolveParent(fr.Path)
+	resolved, err := ResolveFor(fr.Path, needWrite)
 	if err != nil {
-		return m.refuse(st, wire.CodeFilePathInvalid, "cannot resolve the parent directory")
+		if needWrite {
+			return m.refuse(st, wire.CodeFilePathInvalid, "cannot resolve the parent directory")
+		}
+		return m.refuse(st, wire.CodeFileNotFound, "file does not exist")
 	}
-	if !m.cfg.Policy.AuthorizeRemote(resolved, fr.Mode == wire.FileModePush, sourceName) {
+	if !m.cfg.Policy.AuthorizeRemote(resolved, needWrite, sourceName) {
 		return m.refuse(st, wire.CodeFileNotExported, "resolved path escapes the exported prefix")
 	}
 
@@ -1031,7 +1066,7 @@ func (m *Manager) ServeTarget(ctx context.Context, st transport.Stream, req *wir
 	case wire.FileModePush:
 		return m.serveReceive(ctx, st, session, fr)
 	case wire.FileModePull:
-		return m.serveSend(ctx, st, session, fr)
+		return m.serveSend(ctx, st, session, fr, resolved)
 	default:
 		return m.refuse(st, wire.CodeProtocolError, "invalid file mode")
 	}
@@ -1105,10 +1140,20 @@ func (m *Manager) serveReceive(ctx context.Context, st transport.Stream, session
 	return nil
 }
 
-func (m *Manager) serveSend(ctx context.Context, st transport.Stream, session *e2e.Session, fr *wire.FileReq) error {
-	info, err := os.Stat(fr.Path)
+func (m *Manager) serveSend(ctx context.Context, st transport.Stream, session *e2e.Session, fr *wire.FileReq, path string) error {
+	// The path is fully resolved and already authorised, so the file is opened
+	// without following a final symlink and inspected through its handle.
+	f, err := OpenNoFollow(path, os.O_RDONLY, 0)
 	if err != nil {
-		return m.refuse(st, wire.CodeFileNotFound, "file does not exist")
+		if os.IsNotExist(err) {
+			return m.refuse(st, wire.CodeFileNotFound, "file does not exist")
+		}
+		return m.refuse(st, wire.CodeFileIOError, "cannot open the file")
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return m.refuse(st, wire.CodeFileIOError, "cannot stat the file")
 	}
 	if !info.Mode().IsRegular() {
 		return m.refuse(st, wire.CodeFileNotRegular, "not a regular file")
@@ -1116,11 +1161,6 @@ func (m *Manager) serveSend(ctx context.Context, st transport.Stream, session *e
 	if uint64(info.Size()) > m.cfg.MaxSize {
 		return m.refuse(st, wire.CodeFileTooLarge, "file exceeds the maximum size")
 	}
-	f, err := os.Open(fr.Path)
-	if err != nil {
-		return m.refuse(st, wire.CodeFileIOError, "cannot open the file")
-	}
-	defer f.Close()
 
 	ack := &wire.OpenAck{Code: wire.CodeOK, InitialWindow: initialWindow}
 	if session != nil {

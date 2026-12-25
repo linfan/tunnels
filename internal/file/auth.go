@@ -184,6 +184,17 @@ func ResolveParent(path string) (string, error) {
 	return filepath.Join(resolved, filepath.Base(path)), nil
 }
 
+// ResolveFor resolves the path the rules must be re-checked against. A read
+// resolves every component, so a symlinked file cannot reach outside its
+// prefix; a write resolves only the parent, because the receiver refuses a
+// symlinked final component.
+func ResolveFor(path string, needWrite bool) (string, error) {
+	if needWrite {
+		return ResolveParent(path)
+	}
+	return filepath.EvalSymlinks(path)
+}
+
 // OpenNoFollow opens a path without following a final symlink.
 func OpenNoFollow(path string, flag int, perm os.FileMode) (*os.File, error) {
 	return os.OpenFile(path, flag|oNoFollow, perm)
