@@ -20,6 +20,7 @@ import (
 	"tun/internal/proxy"
 	"tun/internal/target"
 	"tun/internal/transport"
+	"tun/internal/wire"
 )
 
 // Config configures one instance.
@@ -310,7 +311,13 @@ func (a *App) Close() {
 		for _, ln := range a.apiListeners {
 			_ = ln.Close()
 		}
+		// Shutdown order: refuse new API work, withdraw mappings, tell the
+		// neighbours, drain streams, then stop.
+		if a.API != nil {
+			a.API.SetShuttingDown(true)
+		}
 		a.Mappings.Stop()
+		a.Mesh.CloseLinks(wire.CodeGoaway, "shutting down")
 		if a.Files != nil {
 			a.Files.Close()
 		}

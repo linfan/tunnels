@@ -611,6 +611,22 @@ func TestViewDigestReflectsSeqs(t *testing.T) {
 	}
 }
 
+// T-130 / T-167: closing the mesh sends GOAWAY and the peer observes it.
+func TestCloseLinksSendsGoaway(t *testing.T) {
+	c := newCluster(t, "client-a", "relay-b")
+	a := c.newNode("client-a", nodeOpts{})
+	b := c.newNode("relay-b", nodeOpts{})
+	addr := b.listen(t)
+	a.connect(t, addr)
+	waitFor(t, "link up", func() bool { return a.mesh.Links() == 1 && b.mesh.Links() == 1 })
+
+	a.mesh.CloseLinks(wire.CodeGoaway, "shutting down")
+	waitFor(t, "peer link closed", func() bool { return b.mesh.Links() == 0 })
+	if b.mesh.Isolated() != true {
+		t.Fatal("the peer must become isolated once the link is gone")
+	}
+}
+
 func TestIsolatedFlagAndNeighbors(t *testing.T) {
 	c := newCluster(t, "client-a", "relay-b")
 	a := c.newNode("client-a", nodeOpts{})

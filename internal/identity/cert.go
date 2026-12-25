@@ -119,9 +119,18 @@ func DeriveNetworkCA(networkKey []byte) (*NetworkCA, error) {
 	return &NetworkCA{Cert: cert, CertDER: der, Priv: priv, Pub: pub}, nil
 }
 
+// ForgetKey drops the derived CA private key from memory. It is called right
+// after the leaf certificate has been issued so the key does not stay in the
+// running process; any key holder can re-derive it, so this is hygiene rather
+// than a security boundary.
+func (ca *NetworkCA) ForgetKey() { ca.Priv = nil }
+
 // IssueLeaf signs a leaf certificate for a persistent identity public key. The
 // leaf never contains the plaintext instance name.
 func (ca *NetworkCA) IssueLeaf(id *Identity) ([]byte, error) {
+	if ca.Priv == nil {
+		return nil, fmt.Errorf("the network CA key has already been discarded")
+	}
 	serial, err := randomSerial()
 	if err != nil {
 		return nil, err

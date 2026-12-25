@@ -511,6 +511,23 @@ func (m *Mesh) LinkInfos() []LinkInfo {
 	return out
 }
 
+// CloseLinks sends GOAWAY on every established link and closes it once its
+// streams have drained. It is used during shutdown.
+func (m *Mesh) CloseLinks(code uint32, msg string) {
+	var links []transport.Link
+	m.query(func() {
+		for e := range m.links {
+			if e.established && !e.closing {
+				e.closing = true
+				links = append(links, e.link)
+			}
+		}
+	})
+	for _, l := range links {
+		_ = l.Close(code, msg)
+	}
+}
+
 // Disconnect closes every link to a neighbour.
 func (m *Mesh) Disconnect(peer wire.NodeID) error {
 	var err error

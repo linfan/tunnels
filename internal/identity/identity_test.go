@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -509,6 +510,38 @@ func TestNetworkKeyLeafShape(t *testing.T) {
 			t.Fatal("a leaf without clientAuth EKU must be rejected")
 		}
 	})
+}
+
+// A pre-issued leaf must work after the derived CA key has been discarded.
+func TestPreIssuedLeafReusesCertificate(t *testing.T) {
+	key := make([]byte, 32)
+	rand.Read(key)
+	ca, err := DeriveNetworkCA(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := newIdentity(t, "db-host")
+	leaf, err := ca.IssueLeaf(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca.ForgetKey()
+
+	auth := &Auth{Mode: ModeNetworkKey, CA: ca, LeafDER: leaf}
+	cfg, err := auth.ClientConfig(id)
+	if err != nil {
+		t.Fatalf("client config with a discarded CA key: %v", err)
+	}
+	if len(cfg.Certificates) != 1 || len(cfg.Certificates[0].Certificate) != 1 {
+		t.Fatal("expected exactly one certificate")
+	}
+	if !bytes.Equal(cfg.Certificates[0].Certificate[0], leaf) {
+		t.Fatal("the pre-issued leaf must be reused verbatim")
+	}
+	// Issuing again must fail loudly rather than panic.
+	if _, err := ca.IssueLeaf(id); err == nil {
+		t.Fatal("issuing after the key was discarded must fail")
+	}
 }
 
 func TestParseNetworkKey(t *testing.T) {

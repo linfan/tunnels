@@ -76,7 +76,7 @@ func Run(env Env) int {
 		fmt.Fprintf(env.Stdout, "tun %s\n", Version)
 		return ExitOK
 	case "help", "--help", "-h":
-		printUsage(env.Stdout)
+		printHelp(env.Stdout)
 		return ExitOK
 	case "keygen":
 		return runKeygen(env, rest)
@@ -95,8 +95,7 @@ func Run(env Env) int {
 	}
 }
 
-func printUsage(w io.Writer) {
-	fmt.Fprint(w, `tun - a self organising tunnel mesh
+const usageText = `tun - a self organising tunnel mesh
 
 Instance modes:
   tun listen   --name NAME --key-file FILE --trust-file FILE --listen tcp://0.0.0.0:7000 --api-port 7801
@@ -107,16 +106,69 @@ Key management:
   tun keygen   --name NAME --key-file FILE [--network-key]
   tun id       --key-file FILE
 
+Diagnostics:
+  tun doctor   [options]
+
 Client commands (use --api and TUN_API_TOKEN):
   tun map list | create --target NAME --local-port N --target-port M | delete ID
   tun peers | status | links
   tun files push --target NAME --target-path PATH --local-path PATH
   tun files pull --target NAME --target-path PATH --local-path PATH
   tun files list | get ID | pause ID | cancel ID
+`
 
+func printUsage(w io.Writer) {
+	fmt.Fprint(w, usageText)
+	fmt.Fprint(w, `
 Every option has an equivalent TUN_* environment variable; run
 "tun help" for the full list.
 `)
+}
+
+func printHelp(w io.Writer) {
+	fmt.Fprint(w, usageText)
+	fmt.Fprint(w, `
+Options (flag, environment variable, default):
+`)
+	for _, o := range config.Options {
+		var head, meta string
+		if o.Secret {
+			head = "  " + o.Env
+			meta = "environment only, no flag"
+		} else {
+			if o.Kind == config.KindBool {
+				head = "  --" + o.Name + "[=BOOL]"
+			} else {
+				head = "  --" + o.Name + " " + optionKindLabel(o.Kind)
+			}
+			meta = "env: " + o.Env
+		}
+		fmt.Fprintln(w, head)
+		if o.Default != "" {
+			meta += ", default: " + o.Default
+		}
+		fmt.Fprintf(w, "      %s [%s]\n", o.Usage, meta)
+	}
+	fmt.Fprint(w, `
+Configuration:
+  Precedence is flag > environment > config file (--config) > default.
+  Unknown options are rejected. List options may be repeated on the command
+  line and are comma separated in the environment or config file. Boolean
+  flags accept --flag and --flag=false.
+`)
+}
+
+func optionKindLabel(kind config.Kind) string {
+	switch kind {
+	case config.KindInt:
+		return "N"
+	case config.KindDuration:
+		return "DURATION"
+	case config.KindStrings:
+		return "VALUE..."
+	default:
+		return "VALUE"
+	}
 }
 
 func parse(env Env, args []string) (*config.Config, error) {
@@ -279,7 +331,10 @@ func runInstance(env Env, mode string, args []string) int {
 			fmt.Fprintf(env.Stderr, "tun %s: %v\n", mode, err)
 			return ExitConfig
 		}
-		auth = &identity.Auth{Mode: identity.ModeNetworkKey, CA: ca}
+		// The leaf is issued once here; the derived CA key is then dropped and
+		// the instance reuses this certificate for TLS.
+		auth = &identity.Auth{Mode: identity.ModeNetworkKey, CA: ca, LeafDER: ownCert}
+		ca.ForgetKey()
 	}
 
 	var pins *identity.PinStore

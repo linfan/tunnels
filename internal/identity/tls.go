@@ -23,6 +23,11 @@ type Auth struct {
 	Mode  Mode
 	Trust *TrustList
 	CA    *NetworkCA
+
+	// LeafDER, when set, is this instance's already issued leaf certificate.
+	// It lets the caller issue the certificate once and then discard the
+	// derived CA key before the process starts serving.
+	LeafDER []byte
 }
 
 // PeerIdentity is the identity proven by a completed TLS handshake.
@@ -50,6 +55,10 @@ func (a *Auth) certificate(id *Identity) (tls.Certificate, error) {
 	case ModeNetworkKey:
 		if a.CA == nil {
 			return tls.Certificate{}, fmt.Errorf("network-key mode requires a derived CA")
+		}
+		if len(a.LeafDER) > 0 {
+			der = a.LeafDER
+			break
 		}
 		der, err = a.CA.IssueLeaf(id)
 	default:
