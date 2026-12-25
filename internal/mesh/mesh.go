@@ -591,6 +591,14 @@ func (m *Mesh) handleSignedOrBuffered(entry *linkEntry, env *wire.Envelope) {
 				}
 			}
 		}
+		if len(entry.pending) >= MaxPendingRecords {
+			// Keep the newest state and drop the oldest buffered record; a gap
+			// is repaired by the sequence and digest checks after the sync.
+			copy(entry.pending, entry.pending[1:])
+			entry.pending[len(entry.pending)-1] = env
+			m.cfg.Metrics.Counter("tun_ctl_rejected_total", "reason", "pending_limit").Inc()
+			return
+		}
 		entry.pending = append(entry.pending, env)
 		return
 	}
@@ -1312,6 +1320,12 @@ func (m *Mesh) applyToLSDB(rec any, id wire.NodeID, epoch string, issued time.Ti
 	case *MapAdd:
 		if cur, ok := o.maps[r.Mapping.ID]; ok && cur.seq >= r.Seq {
 			m.cfg.Metrics.Counter("tun_ctl_rejected_total", "reason", "stale").Inc()
+			return false
+		}
+		if _, known := o.maps[r.Mapping.ID]; !known && len(o.maps) >= MaxMapsPerOrigin {
+			m.cfg.Metrics.Counter("tun_ctl_rejected_total", "reason", "map_limit").Inc()
+			m.log.Warn("dropped a mapping record beyond the per origin limit",
+				"origin", id.String(), "limit", MaxMapsPerOrigin)
 			return false
 		}
 		o.maps[r.Mapping.ID] = &mapEntry{rec: r.Mapping, seq: r.Seq, env: env}

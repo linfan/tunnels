@@ -1,6 +1,7 @@
 package mesh
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -23,6 +24,12 @@ const (
 	MaxHops         = 16
 	DefaultMembers  = 256
 	DedupCacheLimit = 8192
+
+	// MaxPendingRecords bounds the records buffered while a link is still
+	// synchronising, so a peer cannot grow that buffer without limit.
+	MaxPendingRecords = 4096
+	// MaxMapsPerOrigin bounds the mapping records one member may publish.
+	MaxMapsPerOrigin = 1024
 )
 
 // LSANeighbor is one adjacency inside an LSA.
@@ -328,11 +335,15 @@ func parseRecord(kind uint8, body []byte) (rec any, origin, epoch string, err er
 }
 
 // strictUnmarshal decodes JSON while tolerating unknown fields (control
-// messages are forward compatible, 03 §1).
+// messages are forward compatible, 03 §1). A body must still be exactly one
+// document: trailing data is rejected.
 func strictUnmarshal(body []byte, v any) error {
-	dec := json.NewDecoder(strings.NewReader(string(body)))
+	dec := json.NewDecoder(bytes.NewReader(body))
 	if err := dec.Decode(v); err != nil {
 		return err
+	}
+	if dec.More() {
+		return fmt.Errorf("trailing data after the record")
 	}
 	return nil
 }

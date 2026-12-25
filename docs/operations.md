@@ -125,9 +125,14 @@ open failed`, `relay bridge failed`, and API authorisation failures.
 | file size | `--file-max-size` | 10 GiB |
 | API concurrency | fixed | 32 |
 | API rate | fixed | 100/s, burst 200 |
+| records buffered per link while synchronising | fixed | 4096 |
+| mapping records per member | fixed | 1024 |
 
 Above a limit the instance refuses and counts rather than growing without
-bound. Beyond roughly a thousand members the control plane design should be
+bound. The two fixed caps on control records are counted under
+`tun_ctl_rejected_total{reason="pending_limit"}` and
+`tun_ctl_rejected_total{reason="map_limit"}`; a dropped record is repaired by
+the sequence and digest checks once the link is established. Beyond roughly a thousand members the control plane design should be
 re-evaluated; the default assumes a few hundred.
 
 ## Troubleshooting
