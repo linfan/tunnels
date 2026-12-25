@@ -29,11 +29,34 @@ race:
 e2e:
 	$(GO) test -tags e2e -timeout 20m ./test/e2e/...
 
+# Every fuzz target, as package:function.
+FUZZ_TARGETS := \
+	internal/wire:FuzzReadFrame \
+	internal/wire:FuzzDecodeEnvelope \
+	internal/wire:FuzzDecodeOpenReq \
+	internal/wire:FuzzDecodeBatch \
+	internal/wire:FuzzValidTransferPath \
+	internal/file:FuzzReadRecord \
+	internal/file:FuzzDecodeRecords \
+	internal/file:FuzzParseRateLimit \
+	internal/file:FuzzParseRule \
+	internal/file:FuzzValidatePath \
+	internal/mesh:FuzzParseRecord \
+	internal/e2e:FuzzOpenMeta \
+	internal/e2e:FuzzSealMetaRoundTrip \
+	internal/config:FuzzStripJSONC \
+	internal/target:FuzzParseExportRule \
+	internal/target:FuzzValidateHost \
+	internal/api:FuzzDecodeJSON
+
+FUZZTIME ?= 60s
+
 fuzz:
-	$(GO) test ./internal/wire/ -run '^$$' -fuzz FuzzReadFrame -fuzztime 60s
-	$(GO) test ./internal/wire/ -run '^$$' -fuzz FuzzDecodeEnvelope -fuzztime 60s
-	$(GO) test ./internal/wire/ -run '^$$' -fuzz FuzzDecodeOpenReq -fuzztime 60s
-	$(GO) test ./internal/wire/ -run '^$$' -fuzz FuzzDecodeBatch -fuzztime 60s
+	@for t in $(FUZZ_TARGETS); do \
+		pkg=$${t%%:*}; fn=$${t##*:}; \
+		echo "== $$pkg $$fn"; \
+		$(GO) test ./$$pkg/ -run '^$$' -fuzz "^$$fn$$" -fuzztime $(FUZZTIME) || exit 1; \
+	done
 
 fmt:
 	gofmt -l -w .

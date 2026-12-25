@@ -132,7 +132,7 @@ make cross          # six platform binaries plus SHA256SUMS
 make test           # unit and integration tests
 make race           # everything under -race
 make e2e            # the five node acceptance test (-tags e2e)
-make fuzz           # wire decoder fuzz targets
+make fuzz           # every fuzz target (FUZZTIME=60s by default)
 ```
 
 The acceptance test (`test/e2e`) builds five instances in one process tree —
