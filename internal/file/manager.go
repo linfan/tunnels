@@ -85,6 +85,7 @@ type entry struct {
 	cancel      context.CancelFunc
 	stream      transport.Stream
 	localFinal  string
+	lockToken   string
 	bytesDone   atomic.Uint64
 	resumedFrom uint64
 }
@@ -202,7 +203,7 @@ type Manager struct {
 	mu           sync.Mutex
 	transfers    map[string]*entry
 	order        []string
-	pathLocks    map[string]bool
+	pathLocks    map[string]string
 	receives     map[[32]byte]string
 	receiveOrder [][32]byte
 	discards     []discardItem
@@ -237,7 +238,7 @@ func New(cfg Config) *Manager {
 	m := &Manager{
 		cfg:       cfg,
 		transfers: map[string]*entry{},
-		pathLocks: map[string]bool{},
+		pathLocks: map[string]string{},
 		receives:  map[[32]byte]string{},
 		done:      make(chan struct{}),
 	}
@@ -254,6 +255,15 @@ func newTransferID() string {
 		return "t_" + hex.EncodeToString([]byte(time.Now().String()))[:32]
 	}
 	return "t_" + hex.EncodeToString(b[:])
+}
+
+// newLockToken identifies the transfer attempt that owns a path lock.
+func newLockToken() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return hex.EncodeToString([]byte(time.Now().String()))[:32]
+	}
+	return hex.EncodeToString(b[:])
 }
 
 // ValidTransferID reports whether an id matches ^t_[0-9a-f]{32}$.
@@ -417,7 +427,8 @@ func (m *Manager) start(ctx context.Context, req Request, mode uint8) (*Transfer
 		key = wire.FileTransferKey(mode, targetID, self.NodeID, req.TargetPath, req.LocalPath)
 	}
 
-	if !m.acquireSlot(req.LocalPath) {
+	token := newLockToken()
+	if !m.acquireSlot(req.LocalPath, token) {
 		if srcFile != nil {
 			srcFile.Close()
 		}
@@ -426,7 +437,7 @@ func (m *Manager) start(ctx context.Context, req Request, mode uint8) (*Transfer
 
 	t := m.register(mode, req, targetID, key, size, rate)
 	if t == nil {
-		m.releaseSlot(req.LocalPath)
+		m.releaseSlot(req.LocalPath, token)
 		if srcFile != nil {
 			srcFile.Close()
 		}
@@ -436,10 +447,11 @@ func (m *Manager) start(ctx context.Context, req Request, mode uint8) (*Transfer
 	runCtx, cancel := context.WithCancel(context.Background())
 	t.mu.Lock()
 	t.cancel = cancel
+	t.lockToken = token
 	t.mu.Unlock()
 
 	run := func() {
-		defer m.releaseSlot(req.LocalPath)
+		defer m.releaseSlot(req.LocalPath, token)
 		if srcFile != nil {
 			defer srcFile.Close()
 		}
@@ -488,23 +500,40 @@ func statusForAPICode(code string) int {
 	}
 }
 
-func (m *Manager) acquireSlot(path string) bool {
+func (m *Manager) acquireSlot(path, owner string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.pathLocks[path] {
+	if _, busy := m.pathLocks[path]; busy {
 		return false
 	}
 	if m.runningCountLocked() >= m.cfg.MaxTransfers {
 		return false
 	}
-	m.pathLocks[path] = true
+	m.pathLocks[path] = owner
 	return true
 }
 
-func (m *Manager) releaseSlot(path string) {
+// releaseSlot frees a path only for the transfer that holds it, so an old
+// record can never release the lock of a transfer that is still running.
+func (m *Manager) releaseSlot(path, owner string) {
 	m.mu.Lock()
-	delete(m.pathLocks, path)
+	if m.pathLocks[path] == owner {
+		delete(m.pathLocks, path)
+	}
 	m.mu.Unlock()
+}
+
+// claimPath returns whether owner still holds path, and takes it when it is
+// free so a concurrent transfer cannot start writing while temporary files
+// are being removed.
+func (m *Manager) claimPath(path, owner string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if current, busy := m.pathLocks[path]; busy {
+		return current == owner
+	}
+	m.pathLocks[path] = owner
+	return true
 }
 
 func (m *Manager) runningCountLocked() int {
@@ -848,6 +877,8 @@ func (m *Manager) Pause(id string) (*PauseResult, error) {
 	t.PartRetained = true
 	cancel := t.cancel
 	st := t.stream
+	token := t.lockToken
+	localFinal := t.localFinal
 	t.mu.Unlock()
 
 	if cancel != nil {
@@ -857,7 +888,7 @@ func (m *Manager) Pause(id string) (*PauseResult, error) {
 		_ = st.Reset(wire.CodeFileAborted, "paused")
 	}
 	// A paused transfer releases its path so a resume can start immediately.
-	m.releaseSlot(t.localFinal)
+	m.releaseSlot(localFinal, token)
 	m.cfg.Logger.Info("file_transfer_paused", "transfer_id", id, "by", "api")
 	return &PauseResult{Paused: true, State: StatePaused, PartRetained: true}, nil
 }
@@ -889,6 +920,7 @@ func (m *Manager) Cancel(id string) (*CancelResult, error) {
 	key := t.transferKey
 	mode := t.mode
 	remotePath := t.RemotePath
+	token := t.lockToken
 	t.mu.Unlock()
 
 	if cancel != nil {
@@ -897,7 +929,13 @@ func (m *Manager) Cancel(id string) (*CancelResult, error) {
 	if st != nil {
 		_ = st.Reset(wire.CodeFileDiscard, "cancelled")
 	}
-	removed := RemoveTemp(localFinal)
+	// Only touch the path while this transfer owns it: after a record became
+	// terminal another transfer may have taken the path over, and its
+	// temporary files must survive.
+	removed := false
+	if m.claimPath(localFinal, token) {
+		removed = RemoveTemp(localFinal)
+	}
 
 	m.mu.Lock()
 	delete(m.transfers, id)
@@ -907,7 +945,9 @@ func (m *Manager) Cancel(id string) (*CancelResult, error) {
 			break
 		}
 	}
-	delete(m.pathLocks, localFinal)
+	if m.pathLocks[localFinal] == token {
+		delete(m.pathLocks, localFinal)
+	}
 	m.mu.Unlock()
 
 	discard := wire.FileDiscard{
@@ -1086,12 +1126,13 @@ func (m *Manager) refuse(st transport.Stream, code uint32, msg string) error {
 }
 
 func (m *Manager) serveReceive(ctx context.Context, st transport.Stream, session *e2e.Session, fr *wire.FileReq) error {
+	owner := hex.EncodeToString(fr.TransferKey[:])
 	m.mu.Lock()
-	if m.pathLocks[fr.Path] {
+	if _, busy := m.pathLocks[fr.Path]; busy {
 		m.mu.Unlock()
 		return m.refuse(st, wire.CodeFileExists, "another transfer is writing this path")
 	}
-	m.pathLocks[fr.Path] = true
+	m.pathLocks[fr.Path] = owner
 	m.receives[fr.TransferKey] = fr.Path
 	m.receiveOrder = append(m.receiveOrder, fr.TransferKey)
 	for len(m.receiveOrder) > maxTrackedReceives {
@@ -1100,11 +1141,7 @@ func (m *Manager) serveReceive(ctx context.Context, st transport.Stream, session
 		delete(m.receives, oldest)
 	}
 	m.mu.Unlock()
-	defer func() {
-		m.mu.Lock()
-		delete(m.pathLocks, fr.Path)
-		m.mu.Unlock()
-	}()
+	defer m.releaseSlot(fr.Path, owner)
 
 	ack := &wire.OpenAck{Code: wire.CodeOK, InitialWindow: initialWindow}
 	if session != nil {

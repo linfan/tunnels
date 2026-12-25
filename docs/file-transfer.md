@@ -134,6 +134,10 @@ tun files cancel --api http://127.0.0.1:7802 t_0123456789abcdef0123456789abcdef
   a `file_discard` control message that is delivered once the link returns. The
   receiving side only ever deletes part files it registered itself for that
   exact transfer key.
+- Cancel only touches a path while the cancelled transfer still owns it: an
+  old paused or failed record can never release the path lock of a transfer
+  that is running on the same path, and never deletes that transfer's
+  temporary files.
 - Cancel does **not** guarantee the peer had not already renamed the file into
   place. If it had, no temporary file is left behind and the final file stays;
   clean it up manually.

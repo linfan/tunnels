@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/bits"
 
 	"tun/internal/wire"
 )
@@ -252,6 +253,10 @@ func ParseRateLimit(s string) (uint64, error) {
 			break
 		}
 	}
+	// The digit loop must check before it multiplies: a long digit string can
+	// wrap around 64 bits and land on a small value, which would silently
+	// turn into an unlimited transfer.
+	const maxValue = uint64(1) << 62
 	var value uint64
 	if body == "" {
 		return 0, fmt.Errorf("rate limit has no value")
@@ -261,10 +266,15 @@ func ParseRateLimit(s string) (uint64, error) {
 		if c < '0' || c > '9' {
 			return 0, fmt.Errorf("invalid rate limit %q", s)
 		}
-		value = value*10 + uint64(c-'0')
-		if value > 1<<62 {
+		d := uint64(c - '0')
+		if value > (maxValue-d)/10 {
 			return 0, fmt.Errorf("rate limit is too large")
 		}
+		value = value*10 + d
+	}
+	// The suffix multiplier must not wrap either.
+	if hi, lo := bits.Mul64(value, mult); hi != 0 || lo > maxValue {
+		return 0, fmt.Errorf("rate limit is too large")
 	}
 	return value * mult, nil
 }

@@ -43,9 +43,12 @@ func newLimiter(rate uint64) *limiter {
 	return &limiter{rate: rate, burst: burst, tokens: burst, last: time.Now()}
 }
 
-func (l *limiter) wait(n int) {
+// wait charges n payload bytes and blocks until the bucket allows them. It
+// returns as soon as the context is cancelled, so a paused or cancelled
+// transfer never has to sit out a rate limit that would take hours.
+func (l *limiter) wait(ctx context.Context, n int) error {
 	if l == nil {
-		return
+		return nil
 	}
 	now := time.Now()
 	elapsed := now.Sub(l.last).Seconds()
@@ -56,12 +59,22 @@ func (l *limiter) wait(n int) {
 	}
 	l.tokens -= float64(n)
 	if l.tokens >= 0 {
-		return
+		return nil
 	}
 	sleep := time.Duration(-l.tokens / float64(l.rate) * float64(time.Second))
-	time.Sleep(sleep)
 	l.tokens = 0
 	l.last = time.Now()
+	if sleep <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(sleep)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return wire.NewError(wire.CodeFileAborted, "transfer aborted")
+	}
 }
 
 // Send performs the source side of a transfer (03 §4.8).
@@ -131,7 +144,9 @@ func Send(ctx context.Context, st io.ReadWriter, src *os.File, hdr Header, opts 
 		hasher.Write(buf[:n])
 
 		chunk := Chunk{Index: uint32(offset / uint64(chunkSize)), Sum: sum, Data: buf[:n]}
-		lim.wait(n)
+		if err := lim.wait(ctx, n); err != nil {
+			return zero, err
+		}
 		if err := writeRecord(st, RecChunk, chunk.Encode()); err != nil {
 			return zero, err
 		}
