@@ -88,10 +88,14 @@ func TestMappingThroughTunnel(t *testing.T) {
 		t.Fatalf("payload mismatch: got %d bytes, want %d", len(got), len(payload))
 	}
 
+	// The bridge is still closing after the client read its last byte, so the
+	// counters are only final once the connection is gone.
+	testutil.WaitFor(t, "the connection finished", func() bool {
+		snap, ok := a.App.Mappings.Get(mp.ID)
+		return ok && snap.Stats.ActiveConnections == 0 &&
+			snap.Stats.BytesFromLocal > 0 && snap.Stats.BytesToLocal > 0
+	})
 	snap, _ := a.App.Mappings.Get(mp.ID)
-	if snap.Stats.BytesFromLocal == 0 || snap.Stats.BytesToLocal == 0 {
-		t.Fatalf("byte counters not updated: %+v", snap.Stats)
-	}
 	if snap.Stats.TotalConnections != 1 {
 		t.Fatalf("total connections = %d", snap.Stats.TotalConnections)
 	}
