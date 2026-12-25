@@ -71,12 +71,21 @@ func Run(env Env) int {
 
 	cmd := env.Args[0]
 	rest := env.Args[1:]
+	if cmd == "help" || cmd == "--help" || cmd == "-h" {
+		topic := ""
+		if len(rest) > 0 {
+			topic = resolveHelpTopic(rest[0], rest[1:])
+		}
+		printHelp(env.Stdout, topic)
+		return ExitOK
+	}
+	if isKnownCommand(cmd) && hasHelpFlag(rest) {
+		printHelp(env.Stdout, resolveHelpTopic(cmd, rest))
+		return ExitOK
+	}
 	switch cmd {
 	case "version", "--version", "-v":
 		fmt.Fprintf(env.Stdout, "tun %s\n", Version)
-		return ExitOK
-	case "help", "--help", "-h":
-		printHelp(env.Stdout)
 		return ExitOK
 	case "keygen":
 		return runKeygen(env, rest)
@@ -93,6 +102,37 @@ func Run(env Env) int {
 		printUsage(env.Stderr)
 		return ExitConfig
 	}
+}
+
+func isKnownCommand(cmd string) bool {
+	switch cmd {
+	case "keygen", "id", "listen", "connect", "relay", "map", "peers", "status", "links", "files", "doctor":
+		return true
+	}
+	return false
+}
+
+func hasHelpFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--help" || a == "-h" {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveHelpTopic(cmd string, args []string) string {
+	switch cmd {
+	case "map", "files":
+		pos, _ := splitArgs(args)
+		if len(pos) > 0 {
+			return cmd + " " + pos[0]
+		}
+		return cmd
+	case "keygen", "id", "listen", "connect", "relay", "peers", "status", "links", "doctor":
+		return cmd
+	}
+	return ""
 }
 
 const usageText = `tun - a self organising tunnel mesh
@@ -121,41 +161,216 @@ func printUsage(w io.Writer) {
 	fmt.Fprint(w, usageText)
 	fmt.Fprint(w, `
 Every option has an equivalent TUN_* environment variable; run
-"tun help" for the full list.
+"tun --help" for the full list, or "tun <command> --help" for one command.
 `)
 }
 
-func printHelp(w io.Writer) {
-	fmt.Fprint(w, usageText)
-	fmt.Fprint(w, `
-Options (flag, environment variable, default):
-`)
-	for _, o := range config.Options {
-		var head, meta string
-		if o.Secret {
-			head = "  " + o.Env
-			meta = "environment only, no flag"
-		} else {
-			if o.Kind == config.KindBool {
-				head = "  --" + o.Name + "[=BOOL]"
-			} else {
-				head = "  --" + o.Name + " " + optionKindLabel(o.Kind)
-			}
-			meta = "env: " + o.Env
-		}
-		fmt.Fprintln(w, head)
-		if o.Default != "" {
-			meta += ", default: " + o.Default
-		}
-		fmt.Fprintf(w, "      %s [%s]\n", o.Usage, meta)
-	}
-	fmt.Fprint(w, `
+const configHelpText = `
 Configuration:
   Precedence is flag > environment > config file (--config) > default.
   Unknown options are rejected. List options may be repeated on the command
   line and are comma separated in the environment or config file. Boolean
   flags accept --flag and --flag=false.
-`)
+`
+
+var clientOnlyOptions = map[string]bool{
+	"api":         true,
+	"scope":       true,
+	"target":      true,
+	"local-port":  true,
+	"target-port": true,
+	"bind-addr":   true,
+	"target-host": true,
+	"target-path": true,
+	"local-path":  true,
+	"rate-limit":  true,
+	"resume":      true,
+	"wait":        true,
+}
+
+func instanceOptionNames() []string {
+	var names []string
+	for _, o := range config.Options {
+		if !clientOnlyOptions[o.Name] {
+			names = append(names, o.Name)
+		}
+	}
+	return names
+}
+
+var apiClientOptions = []string{"api", "api-token-file", "api-token", "config"}
+
+func withOptions(base []string, extra ...string) []string {
+	out := append([]string{}, base...)
+	return append(out, extra...)
+}
+
+func printHelp(w io.Writer, topic string) {
+	if topic == "" {
+		fmt.Fprint(w, usageText)
+		printOptions(w, nil)
+		fmt.Fprint(w, configHelpText)
+		return
+	}
+	title, usage, notes, options, ok := helpEntry(topic)
+	if !ok {
+		fmt.Fprintf(w, "unknown help topic %q\n\n", topic)
+		printHelp(w, "")
+		return
+	}
+	fmt.Fprintf(w, "%s\n\nUsage:\n", title)
+	for _, line := range usage {
+		fmt.Fprintf(w, "  %s\n", line)
+	}
+	if notes != "" {
+		fmt.Fprintf(w, "\n%s\n", strings.TrimRight(notes, "\n"))
+	}
+	printOptions(w, options)
+	fmt.Fprint(w, configHelpText)
+}
+
+func helpEntry(topic string) (title string, usage []string, notes string, options []string, ok bool) {
+	switch topic {
+	case "listen":
+		return "tun listen - run an instance that accepts inbound tunnel links",
+			[]string{
+				"tun listen --name NAME --key-file FILE --trust-file FILE --listen tcp://0.0.0.0:7000 --api-port 7801",
+				"tun listen --name NAME --key-file FILE --admission network-key --network-key-file FILE --listen ... --api-port 7801",
+			},
+			"listen mode needs at least one --listen and rejects --connect.",
+			instanceOptionNames(), true
+	case "connect":
+		return "tun connect - run an instance that dials a peer",
+			[]string{
+				"tun connect --name NAME --key-file FILE --trust-file FILE --connect tcp://host:7000 --api-port 7801",
+				"tun connect --name NAME --key-file FILE --admission network-key --network-key-file FILE --connect ... --api-port 7801",
+			},
+			"connect mode needs at least one --connect and rejects --listen.",
+			instanceOptionNames(), true
+	case "relay":
+		return "tun relay - run an instance that listens and dials",
+			[]string{
+				"tun relay --name NAME --key-file FILE --trust-file FILE --listen tcp://0.0.0.0:7000 --connect tcp://host:7001 --api-port 7801",
+			},
+			"relay mode needs both --listen and --connect. It forwards streams for\nother instances unless --forward=false.",
+			instanceOptionNames(), true
+	case "keygen":
+		return "tun keygen - create a new identity key file",
+			[]string{"tun keygen --name NAME --key-file FILE [--network-key]"},
+			"  --network-key\n      also generate and print a 64 hex network key",
+			[]string{"name", "key-file", "config"}, true
+	case "id":
+		return "tun id - print the identity stored in a key file",
+			[]string{"tun id --key-file FILE"},
+			"",
+			[]string{"key-file", "allow-insecure-key-perms", "config"}, true
+	case "doctor":
+		return "tun doctor - print the resolved configuration and identity",
+			[]string{"tun doctor [--key-file FILE] [--api-port PORT]"},
+			"",
+			[]string{"key-file", "allow-insecure-key-perms", "admission", "e2e", "api-addr", "api-port", "config"}, true
+	case "status":
+		return "tun status - show instance status through the API",
+			[]string{"tun status [--api URL]"}, "", apiClientOptions, true
+	case "peers":
+		return "tun peers - list network members through the API",
+			[]string{"tun peers [--api URL]"}, "", apiClientOptions, true
+	case "links":
+		return "tun links - list established links through the API",
+			[]string{"tun links [--api URL]"}, "", apiClientOptions, true
+	case "map":
+		return "tun map - manage port mappings through the API",
+			[]string{
+				"tun map list [--scope local|network]",
+				"tun map create --target NAME --local-port N --target-port M [--bind-addr IP] [--target-host HOST]",
+				"tun map delete ID",
+			},
+			"Subcommands:\n  list    list mappings (default)\n  create  create a mapping\n  delete  delete a mapping by id",
+			apiClientOptions, true
+	case "map list":
+		return "tun map list - list mappings through the API",
+			[]string{"tun map list [--scope local|network]"}, "",
+			withOptions(apiClientOptions, "scope"), true
+	case "map create":
+		return "tun map create - open a local port and tunnel it to a target",
+			[]string{"tun map create --target NAME --local-port N --target-port M [--bind-addr IP] [--target-host HOST]"}, "",
+			withOptions(apiClientOptions, "target", "local-port", "target-port", "bind-addr", "target-host"), true
+	case "map delete":
+		return "tun map delete - delete a mapping and release its local port",
+			[]string{"tun map delete ID"}, "", apiClientOptions, true
+	case "files":
+		return "tun files - push, pull and manage file transfers through the API",
+			[]string{
+				"tun files push --target NAME --local-path PATH --target-path PATH",
+				"tun files pull --target NAME --local-path PATH --target-path PATH",
+				"tun files list | get ID | pause ID | cancel ID",
+			},
+			"Subcommands:\n  push    push a local file to a target instance\n  pull    pull a remote file from a target instance\n  list    list transfers (default)\n  get     show one transfer\n  pause   pause a transfer, keeping temporary files\n  cancel  destructively cancel a transfer",
+			apiClientOptions, true
+	case "files push", "files pull":
+		verb := "push a local file to a target instance"
+		if topic == "files pull" {
+			verb = "pull a remote file from a target instance"
+		}
+		return "tun " + topic + " - " + verb,
+			[]string{"tun " + topic + " --target NAME --local-path PATH --target-path PATH"},
+			"",
+			withOptions(apiClientOptions, "target", "target-path", "local-path", "rate-limit", "resume", "wait"), true
+	case "files list":
+		return "tun files list - list file transfers",
+			[]string{"tun files list"}, "", apiClientOptions, true
+	case "files get":
+		return "tun files get - show one file transfer",
+			[]string{"tun files get ID"}, "", apiClientOptions, true
+	case "files pause":
+		return "tun files pause - pause a file transfer",
+			[]string{"tun files pause ID"}, "", apiClientOptions, true
+	case "files cancel":
+		return "tun files cancel - destructively cancel a file transfer",
+			[]string{"tun files cancel ID"}, "", apiClientOptions, true
+	}
+	if strings.HasPrefix(topic, "map ") {
+		return helpEntry("map")
+	}
+	if strings.HasPrefix(topic, "files ") {
+		return helpEntry("files")
+	}
+	return "", nil, "", nil, false
+}
+
+func printOptions(w io.Writer, names []string) {
+	fmt.Fprint(w, "\nOptions (flag, environment variable, default):\n")
+	if names != nil {
+		for _, name := range names {
+			if o, ok := config.Lookup(name); ok {
+				printOption(w, o)
+			}
+		}
+		return
+	}
+	for _, o := range config.Options {
+		printOption(w, o)
+	}
+}
+
+func printOption(w io.Writer, o config.Option) {
+	var head, meta string
+	if o.Secret {
+		head = "  " + o.Env
+		meta = "environment only, no flag"
+	} else {
+		if o.Kind == config.KindBool {
+			head = "  --" + o.Name + "[=BOOL]"
+		} else {
+			head = "  --" + o.Name + " " + optionKindLabel(o.Kind)
+		}
+		meta = "env: " + o.Env
+	}
+	fmt.Fprintln(w, head)
+	if o.Default != "" {
+		meta += ", default: " + o.Default
+	}
+	fmt.Fprintf(w, "      %s [%s]\n", o.Usage, meta)
 }
 
 func optionKindLabel(kind config.Kind) string {

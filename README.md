@@ -82,9 +82,10 @@ environment or a file, never from the command line.
 TUN_API_PORT=7801 TUN_EXPORT="127.0.0.1:5432,10.0.0.0/24:8000-8100" tun listen ...
 ```
 
-`internal/config` holds the full parameter table; `tun help` prints every
-option with its environment variable and default, and the table is enforced by
-a test that fails if an option lacks its environment variable.
+`internal/config` holds the full parameter table; `tun --help` prints every
+option with its environment variable and default (and `tun <command> --help`
+prints the options for one command), and the table is enforced by a test that
+fails if an option lacks its environment variable.
 
 ## HTTP API
 

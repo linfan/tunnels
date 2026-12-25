@@ -55,8 +55,9 @@ tun files list | get ID | pause ID | cancel ID
 Client commands talk to `--api` (default `http://127.0.0.1:7801`) and
 authenticate with `--api-token-file` or `TUN_API_TOKEN`.
 
-`tun help` prints every option with its environment variable and default; it is
-generated from the same parameter table that
+`tun --help` prints every option with its environment variable and default, and
+`tun <command> --help` prints one command's options; both are generated from the
+same parameter table that
 [configuration](configuration.md) documents.
 
 ## Three rules that surprise people

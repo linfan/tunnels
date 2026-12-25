@@ -97,8 +97,9 @@ and an explicit `--mode` must match the subcommand.
 
 ## Parameter reference
 
-`tun help` prints the same table at runtime, with the environment variable and
-default of every option. The table below is generated from
+`tun --help` prints the same table at runtime, with the environment variable and
+default of every option; `tun <command> --help` prints one command's options.
+The table below is generated from
 `internal/config`, which is also the source the environment-completeness test
 checks.
 
