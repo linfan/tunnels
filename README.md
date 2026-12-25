@@ -29,8 +29,10 @@ API for port mappings, directory queries and file transfers.
 - **File transfer**: `POST /v1/files/push` and `/v1/files/pull` with chunk and
   whole file SHA-256 verification, resume, rate limiting, pause and destructive
   cancel.
-- **Optional end to end encryption** (`--e2e=off|preferred|required`) so a relay
-  only forwards ciphertext for port mappings.
+- **Optional end to end encryption** (`--e2e=off|preferred|required`) for both
+  port mappings and file transfers: the endpoint information (or the `FileReq`)
+  travels inside a sealed meta box and every stream byte is wrapped in an E2E
+  record, so a relay only ever forwards ciphertext.
 - **Security by default**: TLS 1.3 only, mutual authentication, no session
   resumption, zero trust exports and file rules, loopback only API.
 
@@ -95,7 +97,7 @@ environment variable.
 | GET | `/v1/mappings?scope=local\|network` | mappings |
 | POST | `/v1/mappings` | create a mapping (idempotent) |
 | GET/DELETE | `/v1/mappings/{id}` | inspect or delete (drains, releases the port) |
-| POST | `/v1/files/push`, `/v1/files/pull` | transfer a file (`?wait=false` for 202) |
+| POST | `/v1/files/push`, `/v1/files/pull` | transfer a file (`?wait=false` for 202); `e2e` in the response reports whether it was end to end encrypted |
 | GET | `/v1/files/transfers` | transfer registry |
 | GET | `/v1/files/transfers/{id}` | transfer detail |
 | POST | `/v1/files/transfers/{id}/pause` | pause, keeping temporary files |
@@ -110,8 +112,9 @@ decoding. Errors use a stable envelope: `{"error":{"code":"…","message":"…"}
 ## Security notes
 
 - A relay terminates TLS and, with `--e2e=off` (the default), can see the
-  payload it forwards. Use trusted relays, `--forward=false` or
-  `--e2e=required` for port mappings.
+  payload it forwards, including file paths and file content. Use trusted
+  relays, `--forward=false` or `--e2e=required`; with E2E the relay sees only
+  stream metadata (target instance name, transfer id, sizes and timing).
 - `network-key` mode means every key holder can mint identities; `trust-list`
   binds names to keys. `--pin-names=on` protects already seen names.
 - Export rules and file rules are zero trust: without them an instance refuses
@@ -140,8 +143,6 @@ and file push plus pull for four node pairs with checksum verification.
 
 ## Known limitations
 
-- File transfers reject end to end encryption (`E2E_UNSUPPORTED`); port
-  mappings support it.
 - Linux is the validated platform. Windows and macOS are cross compiled but
   their platform specific behaviour (socket options, ACLs, firewalls) has not
   been exercised on real machines.
