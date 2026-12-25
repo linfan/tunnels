@@ -190,7 +190,7 @@ key file, trust list entries, restart) or remove the duplicate.
 | `file_resume_invalid` | the part file belongs to a different transfer; retry without `--resume` |
 | `file_no_space` | free space on the receiving side |
 | `file_checksum_mismatch` | transport corruption or a modified source; the transfer is not retried |
-| `e2e_unsupported` | `--e2e=required` but the peer advertises no E2E key |
+| `e2e_unsupported` | `--e2e=required` on either end, and the other end did not use E2E |
 | transfers stuck in `paused` | the link dropped; resume with `--resume`, or cancel to free the disk |
 
 **Performance**

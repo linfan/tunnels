@@ -1043,6 +1043,11 @@ func (m *Manager) ServeTarget(ctx context.Context, st transport.Stream, req *wir
 	if fr == nil {
 		return m.refuse(st, wire.CodeFileUnsupported, "not a file transfer")
 	}
+	// --e2e=required is enforced on both ends: an initiator that sends a
+	// plaintext FileReq must not be able to downgrade the target.
+	if !req.E2EPresent() && m.cfg.E2E == "required" {
+		return m.refuse(st, wire.CodeE2EUnsupported, "this instance requires end to end encryption")
+	}
 
 	if err := ValidatePath(fr.Path); err != nil {
 		return m.refuse(st, wire.CodeFilePathInvalid, "invalid path")

@@ -173,7 +173,9 @@ the file content (it terminates TLS). With `--e2e=preferred` or
 - the response reports `"e2e": true`.
 
 With `--e2e=required` a target that does not advertise an E2E key is refused
-with `e2e_unsupported`; there is no silent downgrade.
+with `e2e_unsupported`; there is no silent downgrade. The target enforces the
+same rule: an instance started with `--e2e=required` refuses a plaintext file
+request with `e2e_unsupported`, whatever the initiator asked for.
 
 ## Querying transfers
 
@@ -201,7 +203,7 @@ id from another instance is a `404` and cannot be paused or cancelled there.
 | `file_too_large` | 413 | above `--file-max-size` |
 | `file_no_space` | 507 | not enough free space |
 | `file_limit` | 429 | `--max-transfers` or the history limit reached |
-| `e2e_unsupported` | 409 | `--e2e=required` and the target has no E2E key |
+| `e2e_unsupported` | 409 | `--e2e=required` on either end, and the other end did not use E2E |
 | `file_checksum_mismatch` | 409 | chunk or whole file verification failed |
 | `file_resume_invalid` | 409 | resume state does not match this transfer |
 | `file_transfer_not_found` | 404 | unknown id, or an id from another instance |

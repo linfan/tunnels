@@ -520,6 +520,12 @@ func (h *Handler) serveTarget(ctx context.Context, st transport.Stream, req *wir
 		h.reject(st, wire.CodeTargetNotFound, "source is not a member")
 		return
 	}
+	// --e2e=required is enforced on both ends: an initiator that sends a
+	// plaintext OPEN must not be able to downgrade the target.
+	if !req.E2EPresent() && h.cfg.E2E == E2ERequired {
+		h.reject(st, wire.CodeE2EUnsupported, "this instance requires end to end encryption")
+		return
+	}
 
 	if req.Proto == wire.ProtoFile {
 		if h.cfg.FileHandler == nil {

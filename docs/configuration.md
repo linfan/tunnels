@@ -193,8 +193,10 @@ instances' listings.
 address; `--allow-metadata-address` lifts the built-in cloud metadata deny.
 
 **End to end encryption.** `--e2e=required` refuses a peer without an E2E key
-instead of downgrading; `preferred` uses E2E when both sides support it. It
-applies to port mappings and to file transfers.
+instead of downgrading, and a target that requires it refuses a plaintext
+OPEN as well, so neither end can be downgraded by the other; `preferred` uses
+E2E when both sides support it. It applies to port mappings and to file
+transfers.
 
 **API.** `--api-port` is required. A non loopback `--api-addr` additionally
 requires a token and a TLS certificate and key; there is no plaintext
