@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -125,7 +126,18 @@ func parse(env Env, args []string) (*config.Config, error) {
 // ---------------------------------------------------------------- keygen / id
 
 func runKeygen(env Env, args []string) int {
-	cfg, err := parse(env, args)
+	// --network-key is a switch here (it generates a key), not the secret
+	// option of the same name used by the instance modes.
+	wantNetworkKey := false
+	filtered := make([]string, 0, len(args))
+	for _, a := range args {
+		if a == "--network-key" {
+			wantNetworkKey = true
+			continue
+		}
+		filtered = append(filtered, a)
+	}
+	cfg, err := parse(env, filtered)
 	if err != nil {
 		fmt.Fprintf(env.Stderr, "tun keygen: %v\n", err)
 		return ExitConfig
@@ -165,7 +177,7 @@ func runKeygen(env Env, args []string) int {
 	fmt.Fprintf(env.Stdout, "node_id:     %s\n", id.NodeID)
 	fmt.Fprintf(env.Stdout, "fingerprint: %s\n", id.Fingerprint)
 
-	if hasFlag(args, "--network-key") {
+	if wantNetworkKey {
 		key := make([]byte, 32)
 		if _, err := cryptorand.Read(key); err != nil {
 			fmt.Fprintf(env.Stderr, "tun keygen: %v\n", err)
@@ -400,6 +412,10 @@ func validateInstance(cfg *config.Config, mode string) []string {
 		problems = append(problems, fmt.Sprintf(format, args...))
 	}
 
+	if declared := cfg.String("mode"); declared != "" && declared != mode {
+		add("--mode %s does not match the %s subcommand", declared, mode)
+	}
+
 	if !wire.ValidName(cfg.String("name")) {
 		add("--name must be a valid instance name (1..63 characters)")
 	}
@@ -543,40 +559,67 @@ func isLoopbackAddr(addr string) bool {
 }
 
 func parseExports(cfg *config.Config) ([]target.ExportRule, error) {
-	if cfg.Bool("export-all") {
-		return target.ExportAllRules(), nil
-	}
 	specs := cfg.Strings("export")
 	from := cfg.Strings("export-from")
-	return target.ParseExportRules(specs, pairFrom(specs, from))
+	if cfg.Bool("export-all") {
+		if len(specs) > 0 || len(from) > 0 {
+			return nil, errors.New("--export-all cannot be combined with --export or --export-from")
+		}
+		return target.ExportAllRules(), nil
+	}
+	pairs, err := pairFrom("export", specs, from)
+	if err != nil {
+		return nil, err
+	}
+	return target.ParseExportRules(specs, pairs)
 }
 
-// pairFrom attaches each --export-from entry to the export it follows. When
-// only one export exists, every source applies to it.
-func pairFrom(specs, from []string) [][]string {
+// pairFrom attaches source instance names to rules. Each --<kind>-from entry
+// may list several names separated by commas. With a single rule every listed
+// source applies to it; with several rules the names are paired positionally,
+// and any other combination is rejected instead of being guessed.
+func pairFrom(kind string, specs, from []string) ([][]string, error) {
+	var names []string
+	for _, group := range from {
+		for _, n := range strings.Split(group, ",") {
+			n = strings.TrimSpace(n)
+			if n == "" {
+				continue
+			}
+			if !wire.ValidName(n) {
+				return nil, fmt.Errorf("--%s-from: invalid instance name %q", kind, n)
+			}
+			names = append(names, n)
+		}
+	}
 	out := make([][]string, len(specs))
-	if len(specs) == 0 {
-		return out
-	}
-	if len(from) >= len(specs) {
+	switch {
+	case len(names) == 0:
+		return out, nil
+	case len(specs) == 0:
+		return nil, fmt.Errorf("--%s-from was given without any --%s rule", kind, kind)
+	case len(specs) == 1:
+		out[0] = names
+		return out, nil
+	case len(names) == len(specs):
 		for i := range specs {
-			out[i] = []string{from[i]}
+			out[i] = []string{names[i]}
 		}
-		return out
+		return out, nil
+	default:
+		return nil, fmt.Errorf("%d source names for %d --%s rules: repeat --%s-from once per rule, or use the inline form addr:port@name-a+name-b",
+			len(names), len(specs), kind, kind)
 	}
-	for i := range specs {
-		if i < len(from) {
-			out[i] = []string{from[i]}
-		}
-	}
-	return out
 }
 
 func parseFilePolicy(cfg *config.Config) (file.Policy, error) {
 	var p file.Policy
 	exports := cfg.Strings("file-export")
 	from := cfg.Strings("file-export-from")
-	pairs := pairFrom(exports, from)
+	pairs, err := pairFrom("file-export", exports, from)
+	if err != nil {
+		return p, err
+	}
 	for i, spec := range exports {
 		rule, err := file.ParseRule(spec, pairs[i])
 		if err != nil {
@@ -807,7 +850,8 @@ func (c *apiClient) fail(status int, out map[string]any) int {
 }
 
 func runClient(env Env, cmd string, args []string) int {
-	cfg, err := parse(env, args)
+	pos, flagArgs := splitArgs(args)
+	cfg, err := parse(env, flagArgs)
 	if err != nil {
 		fmt.Fprintf(env.Stderr, "tun %s: %v\n", cmd, err)
 		return ExitConfig
@@ -844,9 +888,9 @@ func runClient(env Env, cmd string, args []string) int {
 		client.print(out)
 		return exitFor(status)
 	case "map":
-		return runMap(env, client, cfg, args)
+		return runMap(env, client, cfg, pos)
 	case "files":
-		return runFiles(env, client, cfg, args)
+		return runFiles(env, client, cfg, pos)
 	}
 	return ExitConfig
 }
@@ -858,23 +902,26 @@ func exitFor(status int) int {
 	return ExitError
 }
 
-// positional returns the non flag arguments of a client command.
-func positional(args []string) []string {
-	var out []string
+// splitArgs separates the positional words of a client command (its
+// subcommand and ids) from the flags, so the strict option parser never sees
+// a positional argument.
+func splitArgs(args []string) (pos []string, flags []string) {
 	for i := 0; i < len(args); i++ {
-		if strings.HasPrefix(args[i], "--") {
-			if !strings.Contains(args[i], "=") && i+1 < len(args) && !strings.HasPrefix(args[i+1], "--") {
-				i++
-			}
+		a := args[i]
+		if !strings.HasPrefix(a, "--") {
+			pos = append(pos, a)
 			continue
 		}
-		out = append(out, args[i])
+		flags = append(flags, a)
+		if !strings.Contains(a, "=") && i+1 < len(args) && !strings.HasPrefix(args[i+1], "--") {
+			i++
+			flags = append(flags, args[i])
+		}
 	}
-	return out
+	return pos, flags
 }
 
-func runMap(env Env, c *apiClient, cfg *config.Config, args []string) int {
-	pos := positional(args)
+func runMap(env Env, c *apiClient, cfg *config.Config, pos []string) int {
 	sub := "list"
 	if len(pos) > 0 {
 		sub = pos[0]
@@ -930,8 +977,7 @@ func runMap(env Env, c *apiClient, cfg *config.Config, args []string) int {
 	}
 }
 
-func runFiles(env Env, c *apiClient, cfg *config.Config, args []string) int {
-	pos := positional(args)
+func runFiles(env Env, c *apiClient, cfg *config.Config, pos []string) int {
 	sub := "list"
 	if len(pos) > 0 {
 		sub = pos[0]
