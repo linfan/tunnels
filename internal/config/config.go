@@ -359,6 +359,40 @@ func StripJSONC(src []byte) []byte {
 	return out
 }
 
+// Validate reports every value that does not parse as its declared kind. A
+// value that cannot be parsed must never fall back to a zero value, which
+// would silently turn a typo into a disabled feature or an unlimited cap.
+func (c *Config) Validate() []string {
+	var problems []string
+	for _, o := range Options {
+		for _, v := range c.values[o.Name] {
+			if err := validateValue(o, v); err != nil {
+				problems = append(problems, fmt.Sprintf("--%s: %v", o.Name, err))
+			}
+		}
+	}
+	sort.Strings(problems)
+	return problems
+}
+
+func validateValue(o Option, v string) error {
+	switch o.Kind {
+	case KindInt:
+		if _, err := strconv.Atoi(v); err != nil {
+			return fmt.Errorf("%q is not an integer", v)
+		}
+	case KindBool:
+		if _, err := strconv.ParseBool(v); err != nil {
+			return fmt.Errorf("%q is not a boolean (use true or false)", v)
+		}
+	case KindDuration:
+		if _, err := time.ParseDuration(v); err != nil {
+			return fmt.Errorf("%q is not a duration such as 30s or 2m", v)
+		}
+	}
+	return nil
+}
+
 // Has reports whether a value is present.
 func (c *Config) Has(name string) bool {
 	vals, ok := c.values[name]

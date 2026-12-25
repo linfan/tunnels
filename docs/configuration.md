@@ -34,7 +34,9 @@ below; parameters without a default are required (or unused in that mode).
 `--api-token` and `--network-key` are **not** flags: they can only come from
 the environment (`TUN_API_TOKEN`, `TUN_NETWORK_KEY`) or from a file
 (`--api-token-file`, `--network-key-file`). Passing them on the command line
-is refused so they never appear in `ps` output or shell history.
+is refused so they never appear in `ps` output or shell history. A secret key
+in the JSONC configuration file is accepted as well: treat such a file exactly
+like a token file and keep it out of version control.
 
 **Environment**
 
@@ -89,11 +91,18 @@ tun listen: --api-port must be between 1 and 65535
 tun listen: --export-from: invalid instance name "bad name"
 tun listen: a non loopback API needs TUN_API_TOKEN or --api-token-file
 tun listen: --mode relay does not match the listen subcommand
+tun listen: --forward: "maybe" is not a boolean (use true or false)
 ```
 
 Mode consistency is checked as well: `listen` needs at least one `--listen`
 and refuses `--connect`, `connect` is the mirror image, `relay` needs both,
 and an explicit `--mode` must match the subcommand.
+
+A value that does not parse as its own type is an error as well: a boolean
+that is not `true` or `false`, an integer that is not a number and a duration
+that is not `30s` or `2m` are all reported. Nothing ever falls back to `false`
+or `0`, so a typo can never silently disable forwarding or lift a cap. Client
+commands apply the same check before they talk to an API.
 
 ## Parameter reference
 

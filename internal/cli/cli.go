@@ -390,6 +390,16 @@ func parse(env Env, args []string) (*config.Config, error) {
 	return config.Parse(args, env.Getenv)
 }
 
+// reportValues prints every option value that does not parse as its kind and
+// reports whether the command may continue.
+func reportValues(env Env, cmd string, cfg *config.Config) bool {
+	problems := cfg.Validate()
+	for _, p := range problems {
+		fmt.Fprintf(env.Stderr, "tun %s: %s\n", cmd, p)
+	}
+	return len(problems) == 0
+}
+
 // ---------------------------------------------------------------- keygen / id
 
 func runKeygen(env Env, args []string) int {
@@ -407,6 +417,9 @@ func runKeygen(env Env, args []string) int {
 	cfg, err := parse(env, filtered)
 	if err != nil {
 		fmt.Fprintf(env.Stderr, "tun keygen: %v\n", err)
+		return ExitConfig
+	}
+	if !reportValues(env, "keygen", cfg) {
 		return ExitConfig
 	}
 	name := cfg.String("name")
@@ -468,6 +481,9 @@ func runID(env Env, args []string) int {
 	cfg, err := parse(env, args)
 	if err != nil {
 		fmt.Fprintf(env.Stderr, "tun id: %v\n", err)
+		return ExitConfig
+	}
+	if !reportValues(env, "id", cfg) {
 		return ExitConfig
 	}
 	path := cfg.String("key-file")
@@ -691,6 +707,7 @@ func validateInstance(cfg *config.Config, mode string) []string {
 	add := func(format string, args ...any) {
 		problems = append(problems, fmt.Sprintf(format, args...))
 	}
+	problems = append(problems, cfg.Validate()...)
 
 	if declared := cfg.String("mode"); declared != "" && declared != mode {
 		add("--mode %s does not match the %s subcommand", declared, mode)
@@ -801,6 +818,9 @@ func validateInstance(cfg *config.Config, mode string) []string {
 	}
 	if cfg.Int("file-max-size") <= 0 {
 		add("--file-max-size must be positive")
+	}
+	if cfg.Int("max-file-rate") < 0 {
+		add("--max-file-rate must not be negative")
 	}
 	if _, err := parseExports(cfg); err != nil {
 		add("%v", err)
@@ -1136,6 +1156,9 @@ func runClient(env Env, cmd string, args []string) int {
 		fmt.Fprintf(env.Stderr, "tun %s: %v\n", cmd, err)
 		return ExitConfig
 	}
+	if !reportValues(env, cmd, cfg) {
+		return ExitConfig
+	}
 	client, err := newAPIClient(env, cfg)
 	if err != nil {
 		fmt.Fprintf(env.Stderr, "tun %s: %v\n", cmd, err)
@@ -1327,6 +1350,9 @@ func runDoctor(env Env, args []string) int {
 	cfg, err := parse(env, args)
 	if err != nil {
 		fmt.Fprintf(env.Stderr, "tun doctor: %v\n", err)
+		return ExitConfig
+	}
+	if !reportValues(env, "doctor", cfg) {
 		return ExitConfig
 	}
 	report := map[string]any{

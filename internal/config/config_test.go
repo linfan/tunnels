@@ -239,3 +239,76 @@ func TestAccessors(t *testing.T) {
 		t.Fatalf("Names() = %d, want %d", len(Names()), len(Options))
 	}
 }
+
+// A value that does not parse as its declared kind must be reported, never
+// silently turned into false or zero.
+func TestValidateRejectsUnparsableValues(t *testing.T) {
+	cfg, err := Parse([]string{
+		"--forward=maybe",
+		"--pool-size", "abc",
+		"--keepalive", "soon",
+		"--api-port=",
+		"--export-all=yes",
+	}, envFrom(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	problems := cfg.Validate()
+	for _, want := range []string{"--forward", "--pool-size", "--keepalive", "--api-port", "--export-all"} {
+		found := false
+		for _, p := range problems {
+			if strings.Contains(p, want) {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("problem for %s missing: %v", want, problems)
+		}
+	}
+}
+
+func TestValidateAcceptsValidValuesAndDefaults(t *testing.T) {
+	cfg, err := Parse([]string{
+		"--forward=false",
+		"--pool-size", "2",
+		"--keepalive", "5s",
+		"--api-port", "1",
+		"--max-file-rate", "0",
+	}, envFrom(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if problems := cfg.Validate(); len(problems) != 0 {
+		t.Fatalf("valid values reported problems: %v", problems)
+	}
+
+	// Every built-in default must parse as its own kind.
+	defaults, err := Parse(nil, envFrom(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if problems := defaults.Validate(); len(problems) != 0 {
+		t.Fatalf("defaults reported problems: %v", problems)
+	}
+}
+
+// A secret may live in the configuration file; it must then be protected
+// exactly like a token file.
+func TestSecretOptionFromConfigFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tun.jsonc")
+	body := `{"api_token": "token-value", "api_port": 7801}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Parse([]string{"--config", path}, envFrom(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.String("api-token") != "token-value" {
+		t.Fatalf("api-token = %q", cfg.String("api-token"))
+	}
+	if cfg.Source("api-token") != SourceConfig {
+		t.Fatalf("source = %s", cfg.Source("api-token"))
+	}
+}
