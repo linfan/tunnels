@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"tun/internal/e2e"
 	"tun/internal/identity"
 	"tun/internal/mesh"
 	"tun/internal/obs"
@@ -87,8 +88,49 @@ type Handler struct {
 	linkCancels   map[transport.Link]context.CancelFunc
 	relayBySource map[wire.NodeID]int
 	relayByLink   map[transport.Link]int
+	tap           RelayTap
 
 	streamsOpen atomic.Int64
+}
+
+// RelayTap observes what a relay forwards: the OPEN payload it passes
+// downstream and every stream byte in both directions. It exists for
+// diagnostics and tests; a relay must never log or persist this data.
+type RelayTap func(peer string, upstream bool, p []byte)
+
+// SetRelayTap installs a relay observer.
+func (h *Handler) SetRelayTap(tap RelayTap) {
+	h.mu.Lock()
+	h.tap = tap
+	h.mu.Unlock()
+}
+
+func (h *Handler) relayTap() RelayTap {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.tap
+}
+
+// tapSide wraps a bridge side so every byte is reported to a tap.
+type tapSide struct {
+	side
+	tap func([]byte)
+}
+
+func (t *tapSide) Read(p []byte) (int, error) {
+	n, err := t.side.Read(p)
+	if n > 0 {
+		t.tap(p[:n])
+	}
+	return n, err
+}
+
+func (t *tapSide) Write(p []byte) (int, error) {
+	n, err := t.side.Write(p)
+	if n > 0 {
+		t.tap(p[:n])
+	}
+	return n, err
 }
 
 // New builds a proxy handler.
@@ -177,7 +219,7 @@ func NewTraceID() uint64 {
 }
 
 // buildOpen encodes and signs an OpenReq for an endpoint request.
-func (h *Handler) buildOpen(req EndpointRequest) (payload []byte, e2e *e2eSession, path []wire.NodeID, err error) {
+func (h *Handler) buildOpen(req EndpointRequest) (payload []byte, session *e2e.Session, path []wire.NodeID, err error) {
 	self := h.cfg.Identity
 	targetID, ok := h.cfg.Mesh.Resolve(req.TargetName)
 	if !ok {
@@ -212,15 +254,15 @@ func (h *Handler) buildOpen(req EndpointRequest) (payload []byte, e2e *e2eSessio
 				return nil, nil, nil, wire.NewError(wire.CodeE2EUnsupported, "target does not advertise an E2E key")
 			}
 		} else {
-			eph, err := generateEphemeral()
+			eph, err := e2e.GenerateEphemeral()
 			if err != nil {
 				return nil, nil, nil, wire.NewError(wire.CodeE2EFailed, "cannot generate an ephemeral key")
 			}
-			shared, err := sharedSecret(eph, pub)
+			shared, err := e2e.SharedSecret(eph, pub)
 			if err != nil {
 				return nil, nil, nil, wire.NewError(wire.CodeE2EFailed, "%v", err)
 			}
-			metaKey, _, err := deriveKeys(shared, req.TraceID, self.NodeID, targetID)
+			metaKey, _, err := e2e.DeriveKeys(shared, req.TraceID, self.NodeID, targetID)
 			if err != nil {
 				return nil, nil, nil, wire.NewError(wire.CodeE2EFailed, "key derivation failed")
 			}
@@ -228,8 +270,8 @@ func (h *Handler) buildOpen(req EndpointRequest) (payload []byte, e2e *e2eSessio
 			if err != nil {
 				return nil, nil, nil, err
 			}
-			aad := metaAAD(path, req.TargetName, req.MappingID, req.TraceID)
-			box, err := sealMeta(metaKey, block, aad)
+			aad := e2e.MetaAAD(path, req.TargetName, req.MappingID, req.TraceID)
+			box, err := e2e.SealMeta(metaKey, block, aad)
 			if err != nil {
 				return nil, nil, nil, wire.NewError(wire.CodeE2EFailed, "cannot seal the meta box")
 			}
@@ -237,7 +279,7 @@ func (h *Handler) buildOpen(req EndpointRequest) (payload []byte, e2e *e2eSessio
 			copy(open.E2EEphPub[:], eph.PublicKey().Bytes())
 			open.MetaBox = box
 
-			e2e, err = newE2ESession(shared, req.TraceID, self.NodeID, targetID, true)
+			session, err = e2e.NewSession(shared, req.TraceID, self.NodeID, targetID, true)
 			if err != nil {
 				return nil, nil, nil, wire.NewError(wire.CodeE2EFailed, "cannot build the stream keys")
 			}
@@ -254,12 +296,12 @@ func (h *Handler) buildOpen(req EndpointRequest) (payload []byte, e2e *e2eSessio
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	return payload, e2e, path, nil
+	return payload, session, path, nil
 }
 
 // openStream opens a tunnel stream for an endpoint request.
 func (h *Handler) openStream(ctx context.Context, req EndpointRequest) (transport.Stream, error) {
-	payload, e2e, path, err := h.buildOpen(req)
+	payload, session, path, err := h.buildOpen(req)
 	if err != nil {
 		return nil, err
 	}
@@ -275,8 +317,8 @@ func (h *Handler) openStream(ctx context.Context, req EndpointRequest) (transpor
 		return nil, err
 	}
 	h.streamsOpen.Add(1)
-	if e2e != nil {
-		return &e2eStream{Stream: st, session: e2e}, nil
+	if session != nil {
+		return newE2EStream(st, session), nil
 	}
 	return st, nil
 }
@@ -404,7 +446,7 @@ func (h *Handler) handleIncoming(ctx context.Context, l transport.Link, st trans
 		h.serveTarget(ctx, st, req)
 		return
 	}
-	h.serveRelay(ctx, st, req, pos)
+	h.serveRelay(ctx, l, st, req, pos)
 }
 
 // reject answers an OPEN with an error and half closes the stream. A reset
@@ -415,8 +457,10 @@ func (h *Handler) reject(st transport.Stream, code uint32, msg string) {
 	_ = st.CloseWrite()
 }
 
-// serveRelay forwards an OPEN downstream and splices the two streams.
-func (h *Handler) serveRelay(ctx context.Context, up transport.Stream, req *wire.OpenReq, pos int) {
+// serveRelay forwards an OPEN downstream and splices the two streams. It never
+// interprets the payload, so with end to end encryption it only ever sees
+// ciphertext.
+func (h *Handler) serveRelay(ctx context.Context, l transport.Link, up transport.Stream, req *wire.OpenReq, pos int) {
 	if !h.cfg.Forward {
 		h.reject(up, wire.CodeForwardDisabled, "this instance does not forward")
 		return
@@ -450,7 +494,14 @@ func (h *Handler) serveRelay(ctx context.Context, up transport.Stream, req *wire
 		_ = down.Reset(wire.CodeLinkDown, "upstream ack failed")
 		return
 	}
-	if _, _, err := bridge(up, down); err != nil {
+	var upSide, downSide side = up, down
+	if tap := h.relayTap(); tap != nil {
+		peer := l.Peer().Name
+		tap(peer, true, up.Payload())
+		upSide = &tapSide{side: up, tap: func(b []byte) { tap(peer, true, b) }}
+		downSide = &tapSide{side: down, tap: func(b []byte) { tap(peer, false, b) }}
+	}
+	if _, _, err := bridge(upSide, downSide); err != nil {
 		h.cfg.Logger.Warn("relay bridge failed", "next", next.String(), "error", err)
 	}
 	_ = up.Close()
@@ -470,27 +521,34 @@ func (h *Handler) serveTarget(ctx context.Context, st transport.Stream, req *wir
 		return
 	}
 
-	var e2e *e2eSession
+	if req.Proto == wire.ProtoFile {
+		if h.cfg.FileHandler == nil {
+			h.reject(st, wire.CodeFileUnsupported, "file transfers are not enabled")
+			return
+		}
+		// The file handler answers the OPEN, unseals an E2E FileReq itself and
+		// owns the stream lifecycle.
+		_ = h.cfg.FileHandler.ServeTarget(ctx, st, req, sourceMem.Name)
+		return
+	}
+
+	var session *e2e.Session
 	host, port := req.TargetHost, req.TargetPort
 	if req.E2EPresent() {
-		shared, err := sharedSecret(self.E2EPriv, req.E2EEphPub[:])
+		shared, err := e2e.SharedSecret(self.E2EPriv, req.E2EEphPub[:])
 		if err != nil {
 			h.reject(st, wire.CodeE2EFailed, "invalid ephemeral key")
 			return
 		}
-		metaKey, _, err := deriveKeys(shared, req.TraceID, req.Path[0], self.NodeID)
+		metaKey, _, err := e2e.DeriveKeys(shared, req.TraceID, req.Path[0], self.NodeID)
 		if err != nil {
 			h.reject(st, wire.CodeE2EFailed, "key derivation failed")
 			return
 		}
-		aad := metaAAD(req.Path, req.TargetName, req.MappingID, req.TraceID)
-		block, err := openMeta(metaKey, req.MetaBox, aad)
+		aad := e2e.MetaAAD(req.Path, req.TargetName, req.MappingID, req.TraceID)
+		block, err := e2e.OpenMeta(metaKey, req.MetaBox, aad)
 		if err != nil {
 			h.reject(st, wire.CodeE2EFailed, "meta box authentication failed")
-			return
-		}
-		if req.Proto == wire.ProtoFile {
-			h.reject(st, wire.CodeE2EUnsupported, "file transfers must use the file handler")
 			return
 		}
 		eHost, ePort, _, err := wire.DecodeEndpointBlock(req.Proto, block)
@@ -499,21 +557,11 @@ func (h *Handler) serveTarget(ctx context.Context, st transport.Stream, req *wir
 			return
 		}
 		host, port = eHost, ePort
-		e2e, err = newE2ESession(shared, req.TraceID, req.Path[0], self.NodeID, false)
+		session, err = e2e.NewSession(shared, req.TraceID, req.Path[0], self.NodeID, false)
 		if err != nil {
 			h.reject(st, wire.CodeE2EFailed, "cannot build the stream keys")
 			return
 		}
-	}
-
-	if req.Proto == wire.ProtoFile {
-		if h.cfg.FileHandler == nil {
-			h.reject(st, wire.CodeFileUnsupported, "file transfers are not enabled")
-			return
-		}
-		// The file handler answers the OPEN and owns the stream lifecycle.
-		_ = h.cfg.FileHandler.ServeTarget(ctx, st, req, sourceMem.Name)
-		return
 	}
 
 	dialCtx, cancel := context.WithTimeout(ctx, h.cfg.OpenTimeout)
@@ -537,7 +585,7 @@ func (h *Handler) serveTarget(ctx context.Context, st transport.Stream, req *wir
 	}
 
 	ack := &wire.OpenAck{Code: wire.CodeOK, InitialWindow: h.cfg.InitialWindow}
-	if e2e != nil {
+	if session != nil {
 		ack.E2EFlags = wire.AckE2EOK
 	}
 	if err := st.RespondOpen(ack); err != nil {
@@ -546,8 +594,8 @@ func (h *Handler) serveTarget(ctx context.Context, st transport.Stream, req *wir
 	}
 
 	var stream transport.Stream = st
-	if e2e != nil {
-		stream = &e2eStream{Stream: st, session: e2e}
+	if session != nil {
+		stream = newE2EStream(st, session)
 	}
 	tcp, ok := inner.(*net.TCPConn)
 	if !ok {
@@ -583,25 +631,15 @@ func (h *Handler) releaseRelay(source wire.NodeID) {
 // e2eStream wraps a stream with E2E record framing.
 type e2eStream struct {
 	transport.Stream
-	session *e2eSession
-	once    sync.Once
-	r       io.Reader
-	w       io.Writer
+	rw io.ReadWriter
 }
 
-func (s *e2eStream) init() {
-	s.once.Do(func() { s.r, s.w = s.session.wrap(s.Stream) })
+func newE2EStream(st transport.Stream, session *e2e.Session) *e2eStream {
+	return &e2eStream{Stream: st, rw: session.Wrap(st)}
 }
 
-func (s *e2eStream) Read(p []byte) (int, error) {
-	s.init()
-	return s.r.Read(p)
-}
-
-func (s *e2eStream) Write(p []byte) (int, error) {
-	s.init()
-	return s.w.Write(p)
-}
+func (s *e2eStream) Read(p []byte) (int, error)  { return s.rw.Read(p) }
+func (s *e2eStream) Write(p []byte) (int, error) { return s.rw.Write(p) }
 
 // side is one end of a bridge.
 type side interface {

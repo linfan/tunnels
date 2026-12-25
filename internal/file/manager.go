@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"tun/internal/e2e"
 	"tun/internal/identity"
 	"tun/internal/mesh"
 	"tun/internal/obs"
@@ -64,6 +66,7 @@ type Transfer struct {
 	BytesTransferred uint64         `json:"bytes_transferred"`
 	ResumedFrom      uint64         `json:"resumed_from"`
 	RateLimit        uint64         `json:"rate_limit"`
+	E2E              bool           `json:"e2e"`
 	SHA256           string         `json:"sha256,omitempty"`
 	Error            *TransferError `json:"error"`
 	PartRetained     bool           `json:"part_retained"`
@@ -161,6 +164,7 @@ type MeshView interface {
 	MemberByName(name string) (mesh.Member, bool)
 	Route(dst wire.NodeID) ([]wire.NodeID, error)
 	LinkTo(peer wire.NodeID) (transport.Link, bool)
+	E2EPub(id wire.NodeID) ([]byte, bool)
 	Stale() bool
 }
 
@@ -176,6 +180,11 @@ type Config struct {
 	Timeout      time.Duration
 	OpenTimeout  time.Duration
 	History      int
+
+	// E2E is off, preferred or required. With E2E the FileReq travels inside
+	// the sealed meta box and every file record is wrapped in an E2E record,
+	// so a relay only ever forwards ciphertext.
+	E2E string
 
 	Logger  *slog.Logger
 	Metrics *obs.Registry
@@ -610,12 +619,14 @@ func (m *Manager) runInitiator(ctx context.Context, t *entry, req Request, mode 
 	targetID wire.NodeID, key [32]byte, size, mtimeNs, rate uint64, srcFile *os.File) error {
 
 	self := m.cfg.Self
+	traceID := uint64(time.Now().UnixNano())
 	open := &wire.OpenReq{
 		Version:    wire.ProtoVersion,
 		Proto:      wire.ProtoFile,
 		Path:       path,
 		TargetName: req.Target,
-		TraceID:    uint64(time.Now().UnixNano()),
+		MappingID:  transferIDBytes(t.ID),
+		TraceID:    traceID,
 		File: &wire.FileReq{
 			Mode:        mode,
 			Path:        req.TargetPath,
@@ -628,6 +639,12 @@ func (m *Manager) runInitiator(ctx context.Context, t *entry, req Request, mode 
 	if req.Resume {
 		open.File.Flags = wire.FileReqResume
 	}
+
+	session, err := m.negotiateE2E(open, path, targetID, traceID)
+	if err != nil {
+		return err
+	}
+
 	if err := wire.SignOpen(open, self.Priv); err != nil {
 		return err
 	}
@@ -647,9 +664,15 @@ func (m *Manager) runInitiator(ctx context.Context, t *entry, req Request, mode 
 	}
 	t.mu.Lock()
 	t.stream = st
+	t.Transfer.E2E = session != nil
 	t.mu.Unlock()
 
 	progress := func(done uint64) { t.bytesDone.Store(done) }
+
+	var rw io.ReadWriter = st
+	if session != nil {
+		rw = session.Wrap(st)
+	}
 
 	if mode == wire.FileModePush {
 		f, err := os.Open(req.LocalPath)
@@ -666,7 +689,7 @@ func (m *Manager) runInitiator(ctx context.Context, t *entry, req Request, mode 
 			RateLimit:   rate,
 			TransferKey: key,
 		}
-		res, err := Send(ctx, st, f, hdr, SendOptions{RateLimit: rate, Timeout: m.cfg.Timeout, Progress: progress})
+		res, err := Send(ctx, rw, f, hdr, SendOptions{RateLimit: rate, Timeout: m.cfg.Timeout, Progress: progress})
 		if err != nil {
 			m.abortStream(t, st, err)
 			return err
@@ -686,7 +709,7 @@ func (m *Manager) runInitiator(ctx context.Context, t *entry, req Request, mode 
 		Timeout:  m.cfg.Timeout,
 		Progress: progress,
 	}
-	res, err := Receive(ctx, st, req.LocalPath, opts)
+	res, err := Receive(ctx, rw, req.LocalPath, opts)
 	if err != nil {
 		m.abortStream(t, st, err)
 		return err
@@ -697,6 +720,69 @@ func (m *Manager) runInitiator(ctx context.Context, t *entry, req Request, mode 
 	t.mu.Unlock()
 	t.bytesDone.Store(res.BytesWritten)
 	return nil
+}
+
+// negotiateE2E seals the FileReq into the meta box when end to end encryption
+// is enabled and the target advertises an E2E key. With --e2e=required a
+// missing key is an error; there is no silent downgrade.
+func (m *Manager) negotiateE2E(open *wire.OpenReq, path []wire.NodeID, targetID wire.NodeID, traceID uint64) (*e2e.Session, error) {
+	if m.cfg.E2E == "" || m.cfg.E2E == "off" {
+		return nil, nil
+	}
+	pub, ok := m.cfg.Mesh.E2EPub(targetID)
+	if !ok {
+		if m.cfg.E2E == "required" {
+			return nil, wire.NewError(wire.CodeE2EUnsupported, "the target does not advertise an E2E key")
+		}
+		return nil, nil
+	}
+	self := m.cfg.Self
+	eph, err := e2e.GenerateEphemeral()
+	if err != nil {
+		return nil, wire.NewError(wire.CodeE2EFailed, "cannot generate an ephemeral key")
+	}
+	shared, err := e2e.SharedSecret(eph, pub)
+	if err != nil {
+		return nil, wire.NewError(wire.CodeE2EFailed, "%v", err)
+	}
+	metaKey, _, err := e2e.DeriveKeys(shared, traceID, self.NodeID, targetID)
+	if err != nil {
+		return nil, wire.NewError(wire.CodeE2EFailed, "key derivation failed")
+	}
+	block, err := wire.EncodeEndpointBlock(wire.ProtoFile, "", 0, open.File)
+	if err != nil {
+		return nil, err
+	}
+	aad := e2e.MetaAAD(path, open.TargetName, open.MappingID, traceID)
+	box, err := e2e.SealMeta(metaKey, block, aad)
+	if err != nil {
+		return nil, wire.NewError(wire.CodeE2EFailed, "cannot seal the file request")
+	}
+	open.E2EFlags = wire.E2EFlagPresent
+	copy(open.E2EEphPub[:], eph.PublicKey().Bytes())
+	open.MetaBox = box
+	// The plaintext FileReq is replaced by the sealed block.
+	open.File = nil
+
+	session, err := e2e.NewSession(shared, traceID, self.NodeID, targetID, true)
+	if err != nil {
+		return nil, wire.NewError(wire.CodeE2EFailed, "cannot build the stream keys")
+	}
+	return session, nil
+}
+
+// transferIDBytes derives the fixed mapping id of a transfer.
+func transferIDBytes(id string) [16]byte {
+	var out [16]byte
+	if len(id) != 34 {
+		return out
+	}
+	raw, err := hex.DecodeString(id[2:])
+	if err != nil || len(raw) != 16 {
+		return out
+	}
+	copy(out[:], raw)
+	return out
 }
 
 func (m *Manager) abortStream(t *entry, st transport.Stream, err error) {
@@ -891,13 +977,42 @@ func (m *Manager) OnFileDiscard(d wire.FileDiscard) {
 // ServeTarget implements proxy.FileHandler: it answers the OPEN and runs the
 // receiving (push) or sending (pull) side of a transfer.
 func (m *Manager) ServeTarget(ctx context.Context, st transport.Stream, req *wire.OpenReq, sourceName string) error {
-	if req.Proto != wire.ProtoFile || req.File == nil {
+	if req.Proto != wire.ProtoFile {
 		return m.refuse(st, wire.CodeFileUnsupported, "not a file transfer")
 	}
-	if req.E2EPresent() {
-		return m.refuse(st, wire.CodeE2EUnsupported, "end to end encrypted file transfers are not supported")
-	}
+	self := m.cfg.Self
+
 	fr := req.File
+	var session *e2e.Session
+	if req.E2EPresent() {
+		// The FileReq only exists inside the sealed meta box.
+		shared, err := e2e.SharedSecret(self.E2EPriv, req.E2EEphPub[:])
+		if err != nil {
+			return m.refuse(st, wire.CodeE2EFailed, "invalid ephemeral key")
+		}
+		metaKey, _, err := e2e.DeriveKeys(shared, req.TraceID, req.Path[0], self.NodeID)
+		if err != nil {
+			return m.refuse(st, wire.CodeE2EFailed, "key derivation failed")
+		}
+		aad := e2e.MetaAAD(req.Path, req.TargetName, req.MappingID, req.TraceID)
+		block, err := e2e.OpenMeta(metaKey, req.MetaBox, aad)
+		if err != nil {
+			return m.refuse(st, wire.CodeE2EFailed, "file request authentication failed")
+		}
+		_, _, decoded, err := wire.DecodeEndpointBlock(wire.ProtoFile, block)
+		if err != nil || decoded == nil {
+			return m.refuse(st, wire.CodeE2EFailed, "malformed sealed file request")
+		}
+		fr = decoded
+		session, err = e2e.NewSession(shared, req.TraceID, req.Path[0], self.NodeID, false)
+		if err != nil {
+			return m.refuse(st, wire.CodeE2EFailed, "cannot build the stream keys")
+		}
+	}
+	if fr == nil {
+		return m.refuse(st, wire.CodeFileUnsupported, "not a file transfer")
+	}
+
 	if err := ValidatePath(fr.Path); err != nil {
 		return m.refuse(st, wire.CodeFilePathInvalid, "invalid path")
 	}
@@ -914,9 +1029,9 @@ func (m *Manager) ServeTarget(ctx context.Context, st transport.Stream, req *wir
 
 	switch fr.Mode {
 	case wire.FileModePush:
-		return m.serveReceive(ctx, st, req, fr)
+		return m.serveReceive(ctx, st, session, fr)
 	case wire.FileModePull:
-		return m.serveSend(ctx, st, req, fr)
+		return m.serveSend(ctx, st, session, fr)
 	default:
 		return m.refuse(st, wire.CodeProtocolError, "invalid file mode")
 	}
@@ -930,7 +1045,7 @@ func (m *Manager) refuse(st transport.Stream, code uint32, msg string) error {
 	return wire.NewError(code, "%s", msg)
 }
 
-func (m *Manager) serveReceive(ctx context.Context, st transport.Stream, req *wire.OpenReq, fr *wire.FileReq) error {
+func (m *Manager) serveReceive(ctx context.Context, st transport.Stream, session *e2e.Session, fr *wire.FileReq) error {
 	m.mu.Lock()
 	if m.pathLocks[fr.Path] {
 		m.mu.Unlock()
@@ -951,8 +1066,16 @@ func (m *Manager) serveReceive(ctx context.Context, st transport.Stream, req *wi
 		m.mu.Unlock()
 	}()
 
-	if err := st.RespondOpen(&wire.OpenAck{Code: wire.CodeOK, InitialWindow: initialWindow}); err != nil {
+	ack := &wire.OpenAck{Code: wire.CodeOK, InitialWindow: initialWindow}
+	if session != nil {
+		ack.E2EFlags = wire.AckE2EOK
+	}
+	if err := st.RespondOpen(ack); err != nil {
 		return err
+	}
+	var rw io.ReadWriter = st
+	if session != nil {
+		rw = session.Wrap(st)
 	}
 	opts := RecvOptions{
 		Resume:      fr.Flags&wire.FileReqResume != 0,
@@ -961,7 +1084,7 @@ func (m *Manager) serveReceive(ctx context.Context, st transport.Stream, req *wi
 		HasKey:      true,
 		ExpectedKey: fr.TransferKey,
 	}
-	if _, err := Receive(ctx, st, fr.Path, opts); err != nil {
+	if _, err := Receive(ctx, rw, fr.Path, opts); err != nil {
 		code := wire.CodeOf(err)
 		if code == wire.CodeFileDiscard {
 			// A destructive cancel: drop the temporary files immediately.
@@ -982,7 +1105,7 @@ func (m *Manager) serveReceive(ctx context.Context, st transport.Stream, req *wi
 	return nil
 }
 
-func (m *Manager) serveSend(ctx context.Context, st transport.Stream, req *wire.OpenReq, fr *wire.FileReq) error {
+func (m *Manager) serveSend(ctx context.Context, st transport.Stream, session *e2e.Session, fr *wire.FileReq) error {
 	info, err := os.Stat(fr.Path)
 	if err != nil {
 		return m.refuse(st, wire.CodeFileNotFound, "file does not exist")
@@ -999,8 +1122,16 @@ func (m *Manager) serveSend(ctx context.Context, st transport.Stream, req *wire.
 	}
 	defer f.Close()
 
-	if err := st.RespondOpen(&wire.OpenAck{Code: wire.CodeOK, InitialWindow: initialWindow}); err != nil {
+	ack := &wire.OpenAck{Code: wire.CodeOK, InitialWindow: initialWindow}
+	if session != nil {
+		ack.E2EFlags = wire.AckE2EOK
+	}
+	if err := st.RespondOpen(ack); err != nil {
 		return err
+	}
+	var rw io.ReadWriter = st
+	if session != nil {
+		rw = session.Wrap(st)
 	}
 	rate := fr.RateLimit
 	if m.cfg.MaxRate > 0 && (rate == 0 || rate > m.cfg.MaxRate) {
@@ -1014,7 +1145,7 @@ func (m *Manager) serveSend(ctx context.Context, st transport.Stream, req *wire.
 		RateLimit:   rate,
 		TransferKey: fr.TransferKey,
 	}
-	if _, err := Send(ctx, st, f, hdr, SendOptions{RateLimit: rate, Timeout: m.cfg.Timeout}); err != nil {
+	if _, err := Send(ctx, rw, f, hdr, SendOptions{RateLimit: rate, Timeout: m.cfg.Timeout}); err != nil {
 		code := wire.CodeOf(err)
 		if code == wire.CodeOK {
 			code = wire.CodeFileAborted

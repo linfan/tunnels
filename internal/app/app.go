@@ -143,6 +143,7 @@ func New(cfg Config) (*App, error) {
 			MaxRate:      cfg.FileMaxRate,
 			Timeout:      cfg.FileTimeout,
 			History:      cfg.FileHistory,
+			E2E:          cfg.E2E,
 			Logger:       cfg.Logger,
 			Metrics:      cfg.Metrics,
 		})
