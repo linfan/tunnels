@@ -627,6 +627,30 @@ func TestCloseLinksSendsGoaway(t *testing.T) {
 	}
 }
 
+// Shutdown must not depend on a responsive event loop.
+func TestCloseLinksWithoutEventLoop(t *testing.T) {
+	c := newCluster(t, "client-a")
+	id := c.ids["client-a"]
+	m := New(Config{
+		Identity: id,
+		Auth:     c.auth,
+		Mode:     "relay",
+		Logger:   quietLogger(),
+		Metrics:  obs.NewRegistry(),
+	})
+	// Deliberately not started: the event loop never drains the inbox.
+	done := make(chan struct{})
+	go func() {
+		m.CloseLinks(wire.CodeGoaway, "shutting down")
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("CloseLinks must return even when the event loop is unavailable")
+	}
+}
+
 func TestIsolatedFlagAndNeighbors(t *testing.T) {
 	c := newCluster(t, "client-a", "relay-b")
 	a := c.newNode("client-a", nodeOpts{})

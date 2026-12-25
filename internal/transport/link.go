@@ -340,13 +340,17 @@ func (l *baseLink) keepaliveLoop() {
 				l.fail(ErrLinkClosed)
 				return
 			}
-			if err := sessions[0].ping(nonce, uint64(l.cfg.Now().UnixMilli())); err != nil {
-				continue
-			}
+			pingErr := sessions[0].ping(nonce, uint64(l.cfg.Now().UnixMilli()))
+			// The dead peer check must run even when the ping could not be
+			// queued: a stuck writer fills the control queue, and skipping the
+			// check would keep a dead link alive forever.
 			last := time.Unix(0, l.lastPong.Load())
 			if l.cfg.Now().Sub(last) > l.cfg.DeadTimeout {
 				l.fail(wire.NewError(wire.CodeLinkDown, "peer stopped responding to keepalives"))
 				return
+			}
+			if pingErr != nil {
+				l.cfg.Logger.Warn("keepalive could not be sent", "peer", l.peer.Name, "error", pingErr)
 			}
 		}
 	}

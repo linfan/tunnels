@@ -235,14 +235,25 @@ func (s *Session) SendPing(nonce, tsMillis uint64) error {
 // SendFrame sends a priority (non DATA) frame.
 func (s *Session) SendFrame(f *wire.Frame) error { return s.sendPriority(f) }
 
+// priorityQueueTimeout bounds how long a control frame may wait for room in
+// the priority queue. A peer whose writer is stuck must never block the
+// caller, and in particular must never block shutdown, forever.
+const priorityQueueTimeout = 5 * time.Second
+
 func (s *Session) sendPriority(f *wire.Frame) error {
 	if _, err := f.Encode(); err != nil {
 		return err
 	}
 	s.prioPending.Add(1)
+	timer := time.NewTimer(priorityQueueTimeout)
+	defer timer.Stop()
 	select {
 	case s.prioCh <- f:
 		return nil
+	case <-timer.C:
+		s.prioPending.Add(-1)
+		s.dropped.Add(1)
+		return wire.NewError(wire.CodeLinkDown, "control queue is full")
 	case <-s.done:
 		s.prioPending.Add(-1)
 		return s.Err()

@@ -512,19 +512,31 @@ func (m *Mesh) LinkInfos() []LinkInfo {
 }
 
 // CloseLinks sends GOAWAY on every established link and closes it once its
-// streams have drained. It is used during shutdown.
+// streams have drained. It is used during shutdown and must never block on a
+// busy event loop: the link snapshot is taken with a timeout, and a link that
+// cannot be closed gracefully is left to die with the process.
 func (m *Mesh) CloseLinks(code uint32, msg string) {
-	var links []transport.Link
-	m.query(func() {
-		for e := range m.links {
-			if e.established && !e.closing {
-				e.closing = true
-				links = append(links, e.link)
+	links := make(chan []transport.Link, 1)
+	go func() {
+		var out []transport.Link
+		m.query(func() {
+			for e := range m.links {
+				if e.established && !e.closing {
+					e.closing = true
+					out = append(out, e.link)
+				}
 			}
+		})
+		links <- out
+	}()
+
+	select {
+	case out := <-links:
+		for _, l := range out {
+			_ = l.Close(code, msg)
 		}
-	})
-	for _, l := range links {
-		_ = l.Close(code, msg)
+	case <-time.After(2 * time.Second):
+		m.log.Warn("link snapshot timed out during shutdown")
 	}
 }
 

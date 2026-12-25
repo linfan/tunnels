@@ -830,6 +830,43 @@ func TestOpenPayloadParse(t *testing.T) {
 	}
 }
 
+// A peer whose writer is stuck must never block control sends forever: the
+// queue wait is bounded, so shutdown can always proceed.
+func TestControlQueueDoesNotBlockForever(t *testing.T) {
+	ca, cb := net.Pipe()
+	cfg := testConfig(true)
+	cfg.ReadTimeout = time.Minute
+	a, err := NewSession(ca, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.fail(errors.New("test teardown"))
+	// Nobody reads from cb, so the writer blocks on its first frame.
+	_ = cb
+
+	// Let the writer take one frame and block on the unread pipe, then fill
+	// the queue so that no room is left.
+	a.prioCh <- wire.NewPing(1, 1)
+	time.Sleep(100 * time.Millisecond)
+	filler := wire.NewPing(1, 1)
+	for i := 0; i < cap(a.prioCh); i++ {
+		a.prioCh <- filler
+	}
+
+	start := time.Now()
+	err = a.SendGoaway(wire.CodeGoaway, "shutting down")
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("a full control queue must report an error")
+	}
+	if wire.CodeOf(err) != wire.CodeLinkDown {
+		t.Fatalf("want LINK_DOWN, got %v", err)
+	}
+	if elapsed > priorityQueueTimeout+3*time.Second {
+		t.Fatalf("send blocked for %s", elapsed)
+	}
+}
+
 func TestResetPropagatesToPeer(t *testing.T) {
 	p := newPair(t, true, nil)
 	st, srv := p.openPair(t, []byte("x"))
