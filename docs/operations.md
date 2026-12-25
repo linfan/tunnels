@@ -229,6 +229,10 @@ differ, check NTP first.
 
 - No NAT traversal, no inner UDP mapping, no SOCKS5, no TUN device, no online
   key rotation and no runtime reload of trust lists or rules.
+- File rules are checked against the resolved path, so a symlink cannot escape
+  a prefix. An attacker who can replace a parent directory between the check
+  and the write can still redirect it: keep exported and local directories
+  writable only by the operator.
 - Linux is the validated platform; Windows and macOS builds are cross compiled
   but their platform specific behaviour has not been exercised on real
   machines.
