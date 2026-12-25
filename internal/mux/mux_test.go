@@ -18,8 +18,12 @@ import (
 
 func testConfig(isDialer bool) Config {
 	c := DefaultConfig(isDialer)
-	c.ReadTimeout = 5 * time.Second
-	c.WriteTimeout = 5 * time.Second
+	// Production pairs a 15s keepalive with a 30s frame read timeout, so an
+	// idle link never trips the read timeout. These tests disable keepalive,
+	// so the timeout must stay generous or a scheduling stall would tear a
+	// healthy session down. TestReadTimeoutTearsDownLink overrides it.
+	c.ReadTimeout = 30 * time.Second
+	c.WriteTimeout = 15 * time.Second
 	c.TombstoneTTL = 2 * time.Second
 	c.StuckTimeout = 0
 	c.WatchInterval = 50 * time.Millisecond
@@ -782,7 +786,7 @@ func TestConcurrentStreams(t *testing.T) {
 	wg.Wait()
 	close(errs)
 	for err := range errs {
-		t.Fatal(err)
+		t.Fatalf("%v (a=%v b=%v)", err, p.a.Err(), p.b.Err())
 	}
 }
 
