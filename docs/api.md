@@ -31,10 +31,10 @@ tun listen … --api-addr 10.0.0.5 --api-port 7801 \
 
 | Defence | Behaviour |
 |---|---|
-| methods | only `GET`, `POST`, `DELETE`; anything else is `405`, `OPTIONS` included, and no CORS headers are ever sent |
+| methods | only `GET`, `POST`, `DELETE`; anything else is `405`, `OPTIONS` included, and no CORS headers are ever sent. The read only endpoints (`healthz`, `status`, `peers`, `links`, `metrics`, the transfer listing) answer `405` for anything but `GET` |
 | `Origin` | any request carrying an `Origin` header is `403` |
 | `Host` | must match the bind address and the API port; `127.0.0.1`, `localhost` and `[::1]` are accepted on a loopback bind. A foreign host is `403` (DNS rebinding protection) |
-| `Content-Type` | a `POST` with a body must send `application/json`, otherwise `415` |
+| `Content-Type` | a `POST` with a body must send exactly `application/json` (parameters such as `charset` are fine, `application/jsonp` is not), otherwise `415` |
 | body size | at most 64 KiB, otherwise `413` |
 | header size | at most 16 KiB |
 | JSON | unknown fields, trailing data and type errors are `400`; ports must be JSON integers (floats and numeric strings are rejected) |
@@ -106,7 +106,7 @@ RTT, byte counters, open streams and pooled sessions.
 
 | Method | Path | Notes |
 |---|---|---|
-| `GET` | `/v1/mappings?scope=local\|network&target=&state=` | `scope` defaults to `local` |
+| `GET` | `/v1/mappings?scope=local\|network&target=&state=` | `scope` defaults to `local`; an unknown `state` is `400` |
 | `POST` | `/v1/mappings` | `201` created, `200` idempotent repeat |
 | `GET` | `/v1/mappings/{id}` | id must match `^m_[0-9a-f]{32}$` |
 | `DELETE` | `/v1/mappings/{id}` | drains, releases the port |
@@ -120,7 +120,7 @@ validation order and every error code.
 |---|---|---|
 | `POST` | `/v1/files/push` | `?wait=false` returns `202` |
 | `POST` | `/v1/files/pull` | same body |
-| `GET` | `/v1/files/transfers?state=&direction=` | newest first |
+| `GET` | `/v1/files/transfers?state=&direction=` | newest first; an unknown `state` or `direction` is `400` |
 | `GET` | `/v1/files/transfers/{id}` | id must match `^t_[0-9a-f]{32}$` |
 | `POST` | `/v1/files/transfers/{id}/pause` | `{paused, state, part_retained}` |
 | `DELETE` | `/v1/files/transfers/{id}` | `{cancelled, state, temp_files_removed, record_removed, discard_pending}` |

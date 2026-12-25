@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"strconv"
@@ -319,7 +320,11 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 // decodeJSON strictly decodes a request body: unknown fields, trailing data and
 // type errors are rejected.
 func decodeJSON(r *http.Request, v any) error {
-	if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+	// The media type must be exactly application/json: a prefix match would
+	// also accept application/jsonp, and a case sensitive one would reject
+	// Application/JSON.
+	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || media != "application/json" {
 		return errContentType
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, 64<<10))
@@ -342,11 +347,26 @@ var (
 	errTooLarge    = errors.New("request body is too large")
 )
 
+// requireMethod answers 405 unless the request uses the expected method.
+func requireMethod(w http.ResponseWriter, r *http.Request, method string) bool {
+	if r.Method == method {
+		return true
+	}
+	writeError(w, 405, "method_not_allowed", "method not allowed", nil)
+	return false
+}
+
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
 	writeJSON(w, 200, map[string]any{"status": "ok", "name": s.cfg.Self.Name})
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
 	view := s.cfg.Mesh.View()
 	self := s.cfg.Self
 	out := map[string]any{
@@ -380,6 +400,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePeers(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
 	members := s.cfg.Mesh.Members()
 	out := make([]map[string]any, 0, len(members))
 	for _, m := range members {
@@ -406,6 +429,9 @@ func memberDTO(m mesh.Member) map[string]any {
 }
 
 func (s *Server) handleLinks(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
 	writeJSON(w, 200, map[string]any{"links": s.cfg.Mesh.LinkInfos()})
 }
 
@@ -423,6 +449,10 @@ func (s *Server) handleMappings(w http.ResponseWriter, r *http.Request) {
 		f := mapping.Filter{
 			Target: r.URL.Query().Get("target"),
 			State:  mapping.State(r.URL.Query().Get("state")),
+		}
+		if f.State != "" && !knownMappingState(f.State) {
+			writeError(w, 400, "invalid_request", "unknown mapping state", nil)
+			return
 		}
 		writeJSON(w, 200, map[string]any{"mappings": s.cfg.Mappings.List(scope, f)})
 	case http.MethodPost:
@@ -570,6 +600,16 @@ func (s *Server) handleTransfers(w http.ResponseWriter, r *http.Request) {
 		State:     file.State(r.URL.Query().Get("state")),
 		Direction: file.Direction(r.URL.Query().Get("direction")),
 	}
+	// An unknown filter must be reported: silently answering with an empty
+	// list would look exactly like "there is nothing".
+	if f.State != "" && !knownTransferState(f.State) {
+		writeError(w, 400, "invalid_request", "unknown transfer state", nil)
+		return
+	}
+	if f.Direction != "" && !knownTransferDirection(f.Direction) {
+		writeError(w, 400, "invalid_request", "unknown transfer direction", nil)
+		return
+	}
 	writeJSON(w, 200, map[string]any{"transfers": s.cfg.Files.List(f)})
 }
 
@@ -633,11 +673,35 @@ func (s *Server) handleTransferByID(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
 	if !isLoopback(s.cfg.BindAddr) {
 		writeError(w, 403, "forbidden", "metrics are only available on loopback", nil)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"counters": s.cfg.Metrics.Snapshot()})
+}
+
+func knownMappingState(s mapping.State) bool {
+	switch s {
+	case mapping.StateCreating, mapping.StateReady, mapping.StateTargetUnavailable,
+		mapping.StateListenerError, mapping.StateFailed, mapping.StateDraining:
+		return true
+	}
+	return false
+}
+
+func knownTransferState(s file.State) bool {
+	switch s {
+	case file.StateRunning, file.StatePaused, file.StateDone, file.StateFailed:
+		return true
+	}
+	return false
+}
+
+func knownTransferDirection(d file.Direction) bool {
+	return d == file.DirectionPush || d == file.DirectionPull
 }
 
 func (s *Server) writeDecodeError(w http.ResponseWriter, err error) {
