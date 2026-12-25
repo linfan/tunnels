@@ -667,6 +667,8 @@ func runInstance(env Env, mode string, args []string) int {
 	sig := make(chan os.Signal, 2)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	<-sig
+	// A second signal breaks out of a shutdown that is blocked anywhere.
+	go watchForceExit(sig, env.Stderr, os.Exit)
 	logger.Info("shutting down")
 	if instance.API != nil {
 		instance.API.SetShuttingDown(true)
@@ -674,6 +676,14 @@ func runInstance(env Env, mode string, args []string) int {
 	cancel()
 	instance.Close()
 	return ExitOK
+}
+
+// watchForceExit exits the process as soon as a second termination signal
+// arrives, so an operator can always break out of a shutdown that is stuck.
+func watchForceExit(sig <-chan os.Signal, w io.Writer, exit func(int)) {
+	<-sig
+	fmt.Fprintln(w, "second signal received, exiting immediately")
+	exit(ExitSignal)
 }
 
 func validateInstance(cfg *config.Config, mode string) []string {
