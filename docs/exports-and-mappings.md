@@ -155,6 +155,7 @@ Checks, in order (the first failure wins and nothing is left behind):
 | privileged port without permission | `403 local_bind_permission_denied` |
 | any other bind failure | `409 local_bind_failed` |
 | validation probe refused | `409 validate_failed` with `details.target_code` |
+| deleted while it was still being created | `409 mapping_deleted` |
 
 With `validate: false` the mapping is created immediately and problems appear
 at connection time: the connection is reset and `stats.last_error` records

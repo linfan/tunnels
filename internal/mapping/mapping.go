@@ -136,6 +136,27 @@ func (e *entry) snapshot() Mapping {
 	}
 }
 
+func (e *entry) setListener(ln net.Listener) {
+	e.mu.Lock()
+	e.listener = ln
+	e.mu.Unlock()
+}
+
+func (e *entry) closeListener() {
+	e.mu.Lock()
+	ln := e.listener
+	e.mu.Unlock()
+	if ln != nil {
+		_ = ln.Close()
+	}
+}
+
+func (e *entry) isClosing() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.closing
+}
+
 func (e *entry) currentState() State {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -470,9 +491,13 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (Mapping, bool,
 		delete(m.mappings, mp.id)
 		delete(m.byPort, portKey(bindAddr, req.LocalPort))
 		m.mu.Unlock()
-		if mp.listener != nil {
-			mp.listener.Close()
-		}
+		mp.closeListener()
+	}
+	// A delete that arrives while the mapping is still being created must win:
+	// nothing may be bound, published or reported as created afterwards.
+	abort := func() (Mapping, bool, error) {
+		rollback()
+		return Mapping{}, false, apiErr(409, "mapping_deleted", "the mapping was deleted while it was being created")
 	}
 
 	// Target availability.
@@ -500,6 +525,10 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (Mapping, bool,
 		}
 	}
 
+	if mp.isClosing() {
+		return abort()
+	}
+
 	// Bind outside the lock.
 	ln, err := net.Listen("tcp", net.JoinHostPort(bindAddr, strconv.Itoa(int(req.LocalPort))))
 	if err != nil {
@@ -512,7 +541,10 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (Mapping, bool,
 		}
 		return Mapping{}, false, apiErr(409, "local_bind_failed", "cannot bind %s:%d", bindAddr, req.LocalPort)
 	}
-	mp.listener = ln
+	mp.setListener(ln)
+	if mp.isClosing() {
+		return abort()
+	}
 
 	// Optional validation probe.
 	if validate {
@@ -535,6 +567,9 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (Mapping, bool,
 			return Mapping{}, false, e
 		}
 		mp.setValidated(true)
+	}
+	if mp.isClosing() {
+		return abort()
 	}
 
 	mp.setState(StateReady)
@@ -606,10 +641,16 @@ func (m *Manager) publish(mp *entry) {
 
 // serve accepts local connections for a mapping.
 func (m *Manager) serve(mp *entry) {
+	mp.mu.Lock()
+	ln := mp.listener
+	mp.mu.Unlock()
+	if ln == nil {
+		return
+	}
 	var errSince time.Time
 	backoff := 5 * time.Millisecond
 	for {
-		conn, err := mp.listener.Accept()
+		conn, err := ln.Accept()
 		if err != nil {
 			mp.mu.Lock()
 			closing := mp.closing
@@ -657,16 +698,31 @@ func (m *Manager) serve(mp *entry) {
 	}
 }
 
+// acquireSlot reserves one connection slot. Both counters are claimed with a
+// compare and swap, so several accept loops can never push a limit over its
+// configured value.
 func (m *Manager) acquireSlot(mp *entry) bool {
-	if mp.active.Load() >= int64(m.cfg.MaxConnsPerMapping) {
-		return false
+	perMapping := int64(m.cfg.MaxConnsPerMapping)
+	for {
+		cur := mp.active.Load()
+		if cur >= perMapping {
+			return false
+		}
+		if mp.active.CompareAndSwap(cur, cur+1) {
+			break
+		}
 	}
-	if m.globalActive.Load() >= int64(m.cfg.MaxConnections) {
-		return false
+	global := int64(m.cfg.MaxConnections)
+	for {
+		cur := m.globalActive.Load()
+		if cur >= global {
+			mp.active.Add(-1)
+			return false
+		}
+		if m.globalActive.CompareAndSwap(cur, cur+1) {
+			return true
+		}
 	}
-	mp.active.Add(1)
-	m.globalActive.Add(1)
-	return true
 }
 
 func (m *Manager) releaseSlot(mp *entry) {
@@ -749,9 +805,7 @@ func (m *Manager) Delete(ctx context.Context, id string) (*DeleteResult, error) 
 	mp.closing = true
 	mp.state = StateDraining
 	mp.mu.Unlock()
-	if mp.listener != nil {
-		_ = mp.listener.Close()
-	}
+	mp.closeListener()
 	m.cfg.Mesh.PublishMapDel(mp.id)
 
 	drained := 0
