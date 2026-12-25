@@ -525,10 +525,10 @@ func TestStreamIDRules(t *testing.T) {
 	t.Run("non monotonic id", func(t *testing.T) {
 		p := newPair(t, false, nil)
 		p.writeRaw(frameBytes(wire.FrameOpen, 0, 5, []byte("x")))
-		srv := p.acceptServer(t, 5)
-		if err := srv.RespondOpen(&wire.OpenAck{Code: wire.CodeOK, InitialWindow: p.cfgB.InitialStreamWindow}); err != nil {
-			t.Fatal(err)
-		}
+		// The first OPEN is accepted but deliberately not acknowledged: an ack
+		// for a stream the peer session never opened would make that session
+		// fail and close the shared pipe, racing the assertion below.
+		_ = p.acceptServer(t, 5)
 		p.writeRaw(frameBytes(wire.FrameOpen, 0, 3, []byte("x")))
 		waitDone(t, p.b)
 		if wire.CodeOf(p.b.Err()) != wire.CodeBadFrame {
