@@ -212,6 +212,16 @@ func parsePrefix(host string) (netip.Prefix, error) {
 }
 
 func parsePort(s string) (uint16, error) {
+	// Only plain decimal digits: a sign, a space or a radix prefix must not
+	// slip through strconv.Atoi.
+	if s == "" {
+		return 0, fmt.Errorf("invalid port %q", s)
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, fmt.Errorf("invalid port %q", s)
+		}
+	}
 	v, err := strconv.Atoi(s)
 	if err != nil || v < 1 || v > 65535 {
 		return 0, fmt.Errorf("invalid port %q", s)
@@ -354,7 +364,11 @@ func (d *Dialer) Dial(ctx context.Context, host string, port uint16, source stri
 		return nil, wire.NewError(wire.CodeTargetAddrInvalid, "port must be non-zero")
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, d.Timeout)
+	timeout := d.Timeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	addrs, err := d.resolve(ctx, host)
@@ -464,6 +478,16 @@ func (d *Dialer) happyEyeballs(ctx context.Context, addrs []netip.Addr, port uin
 		timerCh = timer.C
 	}
 
+	// reap closes the connections of attempts that are still in flight, so a
+	// late answer can never leak a socket.
+	reap := func(n int) {
+		for i := 0; i < n; i++ {
+			if late := <-results; late.conn != nil {
+				late.conn.Close()
+			}
+		}
+	}
+
 	var lastErr error
 	for pending > 0 {
 		select {
@@ -472,13 +496,7 @@ func (d *Dialer) happyEyeballs(ctx context.Context, addrs []netip.Addr, port uin
 			if r.err == nil {
 				// Cancel and reap the remaining attempts.
 				cancelAll()
-				go func() {
-					for i := 0; i < pending; i++ {
-						if late := <-results; late.conn != nil {
-							late.conn.Close()
-						}
-					}
-				}()
+				go reap(pending)
 				return r.conn, nil
 			}
 			lastErr = r.err
@@ -491,6 +509,7 @@ func (d *Dialer) happyEyeballs(ctx context.Context, addrs []netip.Addr, port uin
 				startRest()
 			}
 		case <-ctx.Done():
+			go reap(pending)
 			return nil, wire.NewError(wire.CodeTargetConnectFailed, "dial timeout")
 		}
 	}
