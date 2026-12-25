@@ -54,6 +54,7 @@ type Config struct {
 	MaxMappings        int
 	MaxConnsPerMapping int
 	MaxConnections     int
+	MaxStreamsPerLink  int
 	AllowPublicBind    bool
 	ReservedPorts      map[uint16]string
 
@@ -152,14 +153,15 @@ func New(cfg Config) (*App, error) {
 	}
 
 	a.Proxy = proxy.New(proxy.Config{
-		Identity:    cfg.Identity,
-		Mesh:        a.Mesh,
-		Dialer:      a.Dialer,
-		Forward:     cfg.Forward,
-		E2E:         cfg.E2E,
-		Logger:      cfg.Logger,
-		Metrics:     cfg.Metrics,
-		FileHandler: fileHandler(a.Files),
+		Identity:          cfg.Identity,
+		Mesh:              a.Mesh,
+		Dialer:            a.Dialer,
+		Forward:           cfg.Forward,
+		E2E:               cfg.E2E,
+		MaxStreamsPerLink: cfg.MaxStreamsPerLink,
+		Logger:            cfg.Logger,
+		Metrics:           cfg.Metrics,
+		FileHandler:       fileHandler(a.Files),
 	})
 
 	a.Mappings = mapping.New(mapping.Config{

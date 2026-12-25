@@ -87,7 +87,7 @@ type Handler struct {
 	mu            sync.Mutex
 	linkCancels   map[transport.Link]context.CancelFunc
 	relayBySource map[wire.NodeID]int
-	relayByLink   map[transport.Link]int
+	streamsByLink map[transport.Link]int
 	tap           RelayTap
 
 	streamsOpen atomic.Int64
@@ -160,7 +160,7 @@ func New(cfg Config) *Handler {
 		cfg:           cfg,
 		linkCancels:   map[transport.Link]context.CancelFunc{},
 		relayBySource: map[wire.NodeID]int{},
-		relayByLink:   map[transport.Link]int{},
+		streamsByLink: map[transport.Link]int{},
 	}
 }
 
@@ -193,7 +193,7 @@ func (h *Handler) DetachLink(l transport.Link) {
 	h.mu.Lock()
 	cancel, ok := h.linkCancels[l]
 	delete(h.linkCancels, l)
-	delete(h.relayByLink, l)
+	delete(h.streamsByLink, l)
 	h.mu.Unlock()
 	if ok {
 		cancel()
@@ -439,6 +439,12 @@ func (h *Handler) handleIncoming(ctx context.Context, l transport.Link, st trans
 		return
 	}
 
+	if !h.reserveLink(l) {
+		h.reject(st, wire.CodeTooManyStreams, "link stream limit reached")
+		return
+	}
+	defer h.releaseLink(l)
+
 	h.streamsOpen.Add(1)
 	defer h.streamsOpen.Add(-1)
 
@@ -612,6 +618,29 @@ func (h *Handler) serveTarget(ctx context.Context, st transport.Stream, req *wir
 	_, _, _ = bridge(stream, tcpSide{tcp})
 	_ = st.Close()
 	inner.Close()
+}
+
+// reserveLink counts one served stream on a link and refuses it once the
+// configured per link limit is reached. The multiplexer bounds a session; a
+// pooled link carries several sessions, so the link needs its own bound.
+func (h *Handler) reserveLink(l transport.Link) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.streamsByLink[l] >= h.cfg.MaxStreamsPerLink {
+		return false
+	}
+	h.streamsByLink[l]++
+	return true
+}
+
+func (h *Handler) releaseLink(l transport.Link) {
+	h.mu.Lock()
+	if n := h.streamsByLink[l]; n > 1 {
+		h.streamsByLink[l] = n - 1
+	} else {
+		delete(h.streamsByLink, l)
+	}
+	h.mu.Unlock()
 }
 
 func (h *Handler) reserveRelay(source wire.NodeID) bool {

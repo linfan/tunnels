@@ -121,6 +121,7 @@ open failed`, `relay bridge failed`, and API authorisation failures.
 | connections per mapping | `--max-conns-per-mapping` | 1024 |
 | connections per instance | `--max-connections` | 16384 |
 | TCP sessions per link | `--pool-size` | 4 |
+| served streams per link | fixed | 8192 |
 | concurrent file transfers | `--max-transfers` | 4 |
 | file size | `--file-max-size` | 10 GiB |
 | API concurrency | fixed | 32 |
@@ -129,7 +130,8 @@ open failed`, `relay bridge failed`, and API authorisation failures.
 | mapping records per member | fixed | 1024 |
 
 Above a limit the instance refuses and counts rather than growing without
-bound. The two fixed caps on control records are counted under
+bound. The stream cap is per link and covers every session of a pooled link;
+a refused stream answers `too_many_streams`. The two fixed caps on control records are counted under
 `tun_ctl_rejected_total{reason="pending_limit"}` and
 `tun_ctl_rejected_total{reason="map_limit"}`; a dropped record is repaired by
 the sequence and digest checks once the link is established. Beyond roughly a thousand members the control plane design should be
