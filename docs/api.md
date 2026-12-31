@@ -79,7 +79,7 @@ when one is configured.
             "lsdb_seqs": { "3f2a…": 42 } },
   "links": [ { "peer": "client-a", "carrier": "tcp", "state": "established",
                "rtt_micros": 812, "bytes_in": 12345, "bytes_out": 6789,
-               "streams": 2, "sessions": 4 } ],
+               "streams": 2, "sessions": 4, "direct": false } ],
   "mappings": 3,
   "transfers": 1
 }
@@ -95,12 +95,15 @@ working. `name_conflict` appears when this instance lost a name adjudication.
 
 Every member with `name`, `node_id`, `fingerprint`, `epoch`, `endpoints`,
 `forward`, `hop`, `via`, `state` (`online`, `unreachable`, `conflict`), `rtt_ms`,
-`maps_digest` and `seq`.
+`maps_digest`, `seq` and `direct`. `hop` and `via` describe the LSA overlay
+route; `direct` is `true` when an established point to point link to that member
+is preferred for new streams.
 
 ### `GET /v1/links`
 
 The established links of this instance: peer, carrier, remote address, state,
-RTT, byte counters, open streams and pooled sessions.
+RTT, byte counters, open streams, pooled sessions and `direct` (`true` for a
+point to point P2P link that is not part of the LSA neighbour graph).
 
 ### Mappings
 

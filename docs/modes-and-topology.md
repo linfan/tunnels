@@ -121,3 +121,25 @@ immediately instead of waiting for them to expire.
 | avoid surprise evictions | keep the default `incumbent-wins` |
 | tolerate a hostile relay | `--e2e=required` on both ends |
 | survive an unreliable path | add a second `--connect` to a different hub |
+
+## Point to point direct links (`--p2p`)
+
+When `--p2p` is enabled (default `true`), a `connect` leaf with no `--listen`
+tunnel endpoint can still receive point to point tunnels on the shared P2P UDP
+socket. Those links are authenticated and admitted like any other link but are
+kept out of the LSA `neighbors` table: the overlay topology remains the hub and
+spoke graph operators configured, while a member with a direct link to another
+member routes its own new streams to it directly (`[A, B]`).
+
+Priority order for member to member streams (mappings and file transfers):
+
+1. Existing direct LSA neighbour link (one overlay hop).
+2. On demand point to point link via host (LAN) candidates.
+3. UDP hole punched point to point tunnel coordinated via a public mesh peer.
+4. Existing BFS source route through relays (for example `A -> C -> B`).
+
+A point to point link never changes `Member.hop` (that field always reports the
+overlay BFS distance); `Member.direct` and `LinkInfo.direct` report whether a
+direct tunnel is currently in use. Relays do not see point to point stream
+traffic at all, which also means `RelayTap` diagnostics and relay byte counters
+only observe streams that actually traverse the relay.

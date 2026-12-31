@@ -26,6 +26,12 @@ API for port mappings, directory queries and file transfers.
   (shared key derives a CA), plus optional name pinning.
 - **Port mappings**: `POST /v1/mappings` opens a local port and bridges every
   connection into the mesh; the target instance authorises with export rules.
+- **Point to point direct tunnels and NAT traversal** (`--p2p`, default on):
+  on demand point to point QUIC links between members (LAN host candidates
+  first, then UDP hole punching coordinated through mesh neighbours with a
+  built in STUN-like reflector on every instance — no external STUN service
+  needed), falling back automatically to mesh source-route relays. Direct
+  links never enter the LSA neighbour graph and can work in `connect` mode.
 - **File transfer**: `POST /v1/files/push` and `/v1/files/pull` with chunk and
   whole file SHA-256 verification, resume, rate limiting, pause and destructive
   cancel.
@@ -87,6 +93,49 @@ option with its environment variable and default (and `tun <command> --help`
 prints the options for one command), and the table is enforced by a test that
 fails if an option lacks its environment variable.
 
+## Point to point direct connections and NAT traversal
+
+With `--p2p=true` (default, env `TUN_P2P`) every instance binds one shared UDP
+socket (`--p2p-port` / `TUN_P2P_PORT`, default `0` = ephemeral) that carries QUIC
+point to point tunnels, STUN-like reflexive address discovery and small hole
+punching datagrams. `tun help` lists the exact flags and environment variables.
+
+When a node A opens a stream towards a non-adjacent member B (mapping validation,
+mapping connections or file transfers), `Mesh.Route` first tries to establish a
+shortest path before falling back to the overlay source route:
+
+1. **Same LAN / host candidates**: concurrent QUIC dials to B's local interface
+   candidate addresses (`host` phase, ~800 ms window).
+2. **NAT hole punching**: A discovers its own public reflexive address (`srflx`)
+   from P2P-capable neighbours via built in RFC 5389 XOR-MAPPED-ADDRESS responses,
+   exchanges signed `host`/`srflx` candidates with B in a routed `KindPunch`
+   (`0x0D`) message relayed hop by hop along the mesh path via C, warms the UDP
+   NAT mappings with fixed-size punch datagrams and dials B's candidates with
+   QUIC over the shared socket.
+3. **Overlay relay fallback**: if hole punching fails (for example symmetric NAT
+   or a peer with `--p2p=false`), A keeps using its normal LSA source route
+   (`A -> C -> B`). Failures arm a 60 s per peer cooldown so subsequent
+   connections do not pay the punch timeout again.
+
+Security and topology properties:
+
+- Direct links use the same mutual TLS 1.3, identity `NodeID` binding,
+  trust-list/network-key admission, name pinning, LSA synchronisation and name
+  conflict adjudication as ordinary links. `--e2e` and target export rules work
+  identically on direct links.
+- Direct links are **not** LSA neighbours: `LSA.neighbors`, `hop` and other
+  nodes' routes are unchanged and P2P churn never triggers LSA floods. Use
+  `direct: true` on `GET /v1/peers` and `GET /v1/links` to see when traffic uses a
+  point to point link.
+- If a direct link breaks, new connections immediately revert to the overlay
+  route (already open streams on a severed transport fail, matching link loss).
+- Hole punching works best on endpoint-independent (cone) NATs that preserve UDP
+  source ports; symmetric NAT or per-destination randomised port mappings
+  typically fall back to mesh relays (intentional).
+- Pass `--p2p=false` (or `TUN_P2P=false`) to disable P2P completely. Star
+  topologies that intentionally pin all traffic through a gateway should set
+  `--p2p=false` on leaves, or disable it on specific nodes.
+
 ## HTTP API
 
 | Method | Path | Purpose |
@@ -147,8 +196,9 @@ and file push plus pull for four node pairs with checksum verification.
 - Linux is the validated platform. Windows and macOS are cross compiled but
   their platform specific behaviour (socket options, ACLs, firewalls) has not
   been exercised on real machines.
-- No NAT traversal, no inner UDP mapping, no SOCKS5, no TUN device, no online
-  key rotation and no runtime reload of trust lists or export rules.
+- No inner UDP mapping, no SOCKS5, no TUN device, no online key rotation and
+  no runtime reload of trust lists or export rules. UDP hole punching works on
+  cone NATs; symmetric NAT uses the existing relay paths (no external STUN/TURN).
 - Mappings are not persisted: restarting an instance drops its mappings.
 - Fault injection (`tc netem`) and long running soak tests are not automated in
   this repository; the race detector and the acceptance test are.

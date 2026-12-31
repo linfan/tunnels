@@ -4,6 +4,13 @@ A **mapping** opens a local TCP port on one instance and forwards every
 accepted connection through the mesh to a service behind another instance. The
 receiving instance decides whether to serve it, using its **export rules**.
 
+With `--p2p` enabled (the default), mapping validation and mapping connections
+between non-adjacent members first try a point to point tunnel (LAN candidates
+then UDP hole punching). Once a point to point link is established, stream bytes
+go directly between the two instances rather than through an intermediate
+relay, and fall back to normal source routing if P2P cannot be established or
+the direct link drops.
+
 ## Export rules
 
 An export rule is an address prefix, a port or port range, and optionally a

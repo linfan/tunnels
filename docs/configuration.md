@@ -128,6 +128,8 @@ checks.
 | `--connect` | `TUN_CONNECT` | list (repeatable) | — | tunnel endpoint to dial (repeatable) |
 | `--forward` | `TUN_FORWARD` | boolean | true | relay streams for other instances |
 | `--endpoints` | `TUN_ENDPOINTS` | list (repeatable) | — | endpoints advertised in the LSA |
+| `--p2p` | `TUN_P2P` | boolean | true | establish direct point to point tunnels before relaying |
+| `--p2p-port` | `TUN_P2P_PORT` | integer | 0 | UDP port for point to point tunnels and NAT traversal (0 = ephemeral) |
 | `--name-conflict-policy` | `TUN_NAME_CONFLICT_POLICY` | string | incumbent-wins | incumbent-wins or tie-break |
 | `--map-propagation` | `TUN_MAP_PROPAGATION` | string | network | network or owner-only |
 | `--max-members` | `TUN_MAX_MEMBERS` | integer | 256 | maximum network members |
@@ -190,6 +192,14 @@ key, so a network-key deployment must set `--admission network-key` or
 **Mode and endpoints.** `--listen` and `--connect` take `tcp://host:port` or
 `udp://host:port`. `--endpoints` is what the instance advertises in its link
 state record; when it is empty the `--listen` addresses are advertised.
+
+**Point to point tunnels.** `--p2p` (default `true`, `TUN_P2P`) enables direct
+QUIC links between members on demand: LAN host candidates first, then UDP hole
+punching coordinated through neighbours with a built in STUN-like reflector,
+then normal relay fallback. `--p2p-port` (`TUN_P2P_PORT`, 0..65535, default `0`)
+fixes the shared UDP port used for both listening and dialing P2P QUIC, which is
+convenient for router port forwarding. Disable P2P with `--p2p=false` or
+`TUN_P2P=false` to preserve a pure hub/star topology.
 
 **Mesh.** `--lsa-refresh` and `--lsa-ttl` control steady state control
 traffic: keep the TTL at least three times the refresh interval.
