@@ -26,10 +26,16 @@ type handshakeResult struct {
 
 // handshake performs the HELLO / HELLO_ACK exchange (03 §2). Both sides send
 // their HELLO first, validate the peer, then exchange acknowledgements.
-func handshake(io controlIO, cfg *Config, peerID *identity.PeerIdentity, isolated bool) (*handshakeResult, error) {
+func handshake(io controlIO, cfg *Config, peerID *identity.PeerIdentity, isolated bool, directOpt ...bool) (*handshakeResult, error) {
 	hello := cfg.Handshaker.Hello()
 	if hello == nil {
 		return nil, errors.New("transport: handshaker returned no HELLO")
+	}
+	if len(directOpt) > 0 && directOpt[0] {
+		hello.Direct = true
+	}
+	if hello.P2PPort == 0 {
+		hello.P2PPort = cfg.P2PPort
 	}
 	if hello.Proto == 0 {
 		hello.Proto = int(wire.ProtoVersion)
@@ -263,6 +269,8 @@ func peerInfoFrom(hello *wire.Hello, addr, carrier string, peerID *identity.Peer
 		Agent:               hello.Agent,
 		StartedAt:           hello.StartedAt,
 		Isolated:            hello.Isolated,
+		Direct:              hello.Direct,
+		P2PPort:             hello.P2PPort,
 	}
 	if peerID != nil {
 		info.Pub = peerID.Pub

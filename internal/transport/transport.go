@@ -64,6 +64,8 @@ type PeerInfo struct {
 	Agent               string
 	StartedAt           time.Time
 	Isolated            bool
+	Direct              bool
+	P2PPort             uint16
 }
 
 // HasFeature reports whether the peer declared a feature.
@@ -163,6 +165,7 @@ type Config struct {
 	Mode       string
 	Endpoints  []string
 	Agent      string
+	P2PPort    uint16
 
 	MaxStreams          uint32
 	InitialStreamWindow uint32
