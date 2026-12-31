@@ -17,6 +17,7 @@ import (
 	"tun/internal/mapping"
 	"tun/internal/mesh"
 	"tun/internal/obs"
+	"tun/internal/p2p"
 	"tun/internal/proxy"
 	"tun/internal/target"
 	"tun/internal/transport"
@@ -35,6 +36,7 @@ type Config struct {
 	Forward            bool
 	P2P                bool
 	P2PPort            int
+	P2PConfig          p2p.Config
 	Endpoints          []string
 	E2E                string
 	NameConflictPolicy string
@@ -81,6 +83,7 @@ type App struct {
 	Dialer   *target.Dialer
 	Files    *file.Manager
 	API      *api.Server
+	P2P      *p2p.Coordinator
 
 	cfg      Config
 	carriers map[string]transport.Carrier
@@ -206,6 +209,21 @@ func New(cfg Config) (*App, error) {
 	a.carriers["tcp"] = transport.NewTCPCarrier(tcfg)
 	a.carriers["udp"] = transport.NewQUICCarrier(tcfg)
 
+	if cfg.P2P {
+		cfg.P2PConfig.Port = cfg.P2PPort
+		if cfg.P2PConfig.Logger == nil {
+			cfg.P2PConfig.Logger = cfg.Logger
+		}
+		if cfg.P2PConfig.Metrics == nil {
+			cfg.P2PConfig.Metrics = cfg.Metrics
+		}
+		coord, err := p2p.New(tcfg, a.Mesh, cfg.Identity, cfg.P2PConfig)
+		if err != nil {
+			return nil, err
+		}
+		a.P2P = coord
+	}
+
 	return a, nil
 }
 
@@ -252,6 +270,9 @@ func (a *App) StartAPI(ctx context.Context, cfg api.Config) (string, error) {
 
 // Start launches the mesh and the mapping state loop.
 func (a *App) Start(ctx context.Context) error {
+	if a.P2P != nil {
+		a.P2P.Start(ctx)
+	}
 	if err := a.Mesh.Start(ctx); err != nil {
 		return err
 	}
@@ -322,6 +343,9 @@ func (a *App) Close() {
 		}
 		a.Mappings.Stop()
 		a.Mesh.CloseLinks(wire.CodeGoaway, "shutting down")
+		if a.P2P != nil {
+			a.P2P.Close()
+		}
 		if a.Files != nil {
 			a.Files.Close()
 		}

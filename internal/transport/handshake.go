@@ -269,7 +269,6 @@ func peerInfoFrom(hello *wire.Hello, addr, carrier string, peerID *identity.Peer
 		Agent:               hello.Agent,
 		StartedAt:           hello.StartedAt,
 		Isolated:            hello.Isolated,
-		Direct:              hello.Direct,
 		P2PPort:             hello.P2PPort,
 	}
 	if peerID != nil {

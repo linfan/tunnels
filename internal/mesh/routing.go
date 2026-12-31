@@ -1,6 +1,7 @@
 package mesh
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
@@ -155,6 +156,9 @@ func (m *Mesh) rebuildMembers(best map[wire.NodeID]routeEntry) {
 		} else {
 			mem.State = "unreachable"
 		}
+		if m.hasDirectLocked(id) {
+			mem.Direct = true
+		}
 		if m.conflict != nil && m.conflict.LoserNodeID == id.String() {
 			mem.State = "conflict"
 		}
@@ -214,61 +218,115 @@ func (m *Mesh) Resolve(name string) (wire.NodeID, bool) {
 	return mem.NodeID, true
 }
 
-// Route returns the source route from this instance to dst.
+// Route returns the best data path from this instance to dst. An established
+// point to point direct link yields the two node path [self, dst]; when the
+// overlay route is relayed (more than one hop) and a direct dialer is installed,
+// Route first gives the dialer one bounded chance to establish a direct link.
 func (m *Mesh) Route(dst wire.NodeID) ([]wire.NodeID, error) {
+	path, err := m.routeOnce(dst)
+	if err != nil || dst == m.cfg.Identity.NodeID || len(path) <= 2 {
+		return path, err
+	}
+	m.directMu.RLock()
+	dd := m.directDialer
+	m.directMu.RUnlock()
+	if dd == nil {
+		return path, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	_ = dd.EnsureDirect(ctx, dst)
+	return m.routeOnce(dst)
+}
+
+func (m *Mesh) routeOnce(dst wire.NodeID) ([]wire.NodeID, error) {
 	var path []wire.NodeID
 	var err error
-	m.query(func() {
-		if dst == m.cfg.Identity.NodeID {
-			path = []wire.NodeID{dst}
-			return
-		}
-		if _, ok := m.origins[dst]; !ok {
-			err = wire.NewError(wire.CodeTargetNotFound, "target is not a member")
-			return
-		}
-		p, ok := m.routes[dst]
-		if !ok {
-			err = wire.NewError(wire.CodeTargetUnreachable, "no route to target")
-			return
-		}
-		if len(p) > m.cfg.MaxHops {
-			err = wire.NewError(wire.CodeTooManyHops, "route exceeds %d hops", m.cfg.MaxHops)
-			return
-		}
-		path = append([]wire.NodeID(nil), p...)
-	})
+	m.query(func() { path, err = m.routeLocked(dst) })
 	return path, err
 }
 
-// LinkTo returns an established link to a direct neighbour.
+// routeLocked computes the route without invoking the direct dialer. Caller
+// must be on the mesh event loop (inside m.query/m.do).
+func (m *Mesh) routeLocked(dst wire.NodeID) ([]wire.NodeID, error) {
+	if dst == m.cfg.Identity.NodeID {
+		return []wire.NodeID{dst}, nil
+	}
+	if m.hasDirectLocked(dst) {
+		return []wire.NodeID{m.cfg.Identity.NodeID, dst}, nil
+	}
+	if _, ok := m.origins[dst]; !ok {
+		return nil, wire.NewError(wire.CodeTargetNotFound, "target is not a member")
+	}
+	p, ok := m.routes[dst]
+	if !ok {
+		return nil, wire.NewError(wire.CodeTargetUnreachable, "no route to target")
+	}
+	if len(p) > m.cfg.MaxHops {
+		return nil, wire.NewError(wire.CodeTooManyHops, "route exceeds %d hops", m.cfg.MaxHops)
+	}
+	return append([]wire.NodeID(nil), p...), nil
+}
+
+// LinkTo returns an established link to a node, preferring a point to point
+// direct link when one exists.
 func (m *Mesh) LinkTo(peer wire.NodeID) (transport.Link, bool) {
 	var out transport.Link
-	found := false
-	m.query(func() {
-		for _, e := range m.neighbors[peer] {
-			if e.established && !e.closing {
-				out = e.link
-				found = true
-				return
-			}
-		}
-	})
+	var found bool
+	m.query(func() { out, found = m.linkToLocked(peer) })
 	return out, found
 }
 
-// IsNeighbor reports whether a node is a direct neighbour.
-func (m *Mesh) IsNeighbor(id wire.NodeID) bool {
-	out := false
-	m.query(func() {
-		for _, e := range m.neighbors[id] {
-			if e.established && !e.closing {
-				out = true
-				return
-			}
+// linkToLocked runs on the mesh event loop.
+func (m *Mesh) linkToLocked(peer wire.NodeID) (transport.Link, bool) {
+	for _, e := range m.directLinks[peer] {
+		if e.established && !e.closing {
+			return e.link, true
 		}
-	})
+	}
+	for _, e := range m.neighbors[peer] {
+		if e.established && !e.closing {
+			return e.link, true
+		}
+	}
+	return nil, false
+}
+
+// HasDirect reports whether an established point to point link to peer exists.
+func (m *Mesh) HasDirect(peer wire.NodeID) bool {
+	var out bool
+	m.query(func() { out = m.hasDirectLocked(peer) })
 	return out
+}
+
+func (m *Mesh) hasDirectLocked(peer wire.NodeID) bool {
+	for _, e := range m.directLinks[peer] {
+		if e.established && !e.closing {
+			return true
+		}
+	}
+	return false
+}
+
+// IsNeighbor reports whether a node has an established link with this instance
+// (either an LSA neighbour link or a point to point direct link). Source route
+// validation in proxy relies on this to accept Path=[src, dst] over a direct link.
+func (m *Mesh) IsNeighbor(id wire.NodeID) bool {
+	var out bool
+	m.query(func() { out = m.isNeighborLocked(id) })
+	return out
+}
+
+func (m *Mesh) isNeighborLocked(id wire.NodeID) bool {
+	if m.hasDirectLocked(id) {
+		return true
+	}
+	for _, e := range m.neighbors[id] {
+		if e.established && !e.closing {
+			return true
+		}
+	}
+	return false
 }
 
 // Neighbors returns the direct neighbour node ids.
@@ -481,6 +539,7 @@ type LinkInfo struct {
 	Streams   int       `json:"streams"`
 	Sessions  int       `json:"sessions"`
 	Since     time.Time `json:"since"`
+	Direct    bool      `json:"direct"`
 }
 
 // LinkInfos returns every established link.
@@ -504,6 +563,7 @@ func (m *Mesh) LinkInfos() []LinkInfo {
 				Streams:   st.StreamsOpen,
 				Sessions:  st.Sessions,
 				Since:     st.Since,
+				Direct:    e.direct,
 			})
 		}
 	})

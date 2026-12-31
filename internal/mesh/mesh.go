@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tun/internal/identity"
@@ -125,6 +126,7 @@ type Member struct {
 	MapsDigest  string
 	Seq         int64
 	Features    []string
+	Direct      bool
 }
 
 // View describes the local view of the network.
@@ -212,6 +214,9 @@ type linkEntry struct {
 	frameWindow    time.Time
 	frames         int
 	overLimitSince time.Time
+	direct         bool
+	punchWindow    time.Time
+	punchFrames    int
 }
 
 // Mesh is the link state mesh.
@@ -228,43 +233,50 @@ type Mesh struct {
 	startedAt time.Time
 
 	// Everything below is owned by the event loop goroutine.
-	origins   map[wire.NodeID]*origin
-	dedup     map[dedupKey]struct{}
-	dedupRing []dedupKey
-	links     map[*linkEntry]bool
-	byLink    map[transport.Link]*linkEntry
-	neighbors map[wire.NodeID][]*linkEntry
-	members   map[wire.NodeID]*Member
-	routes    map[wire.NodeID][]wire.NodeID
-	seq       int64
-	conflict  *NameConflict
-	keyCache  map[wire.NodeID]ed25519.PublicKey
+	origins     map[wire.NodeID]*origin
+	dedup       map[dedupKey]struct{}
+	dedupRing   []dedupKey
+	links       map[*linkEntry]bool
+	byLink      map[transport.Link]*linkEntry
+	neighbors   map[wire.NodeID][]*linkEntry
+	directLinks map[wire.NodeID][]*linkEntry
+	members     map[wire.NodeID]*Member
+	routes      map[wire.NodeID][]wire.NodeID
+	seq         int64
+	conflict    *NameConflict
+	keyCache    map[wire.NodeID]ed25519.PublicKey
 
 	routeDirty    bool
 	lastRouteCalc time.Time
 	fileDiscard   func(wire.FileDiscard)
 	observer      LinkObserver
+
+	directMu     sync.RWMutex
+	directDialer DirectDialer
+	punchInbox   chan<- *wire.PunchMsg
+	p2pPort      atomic.Uint32
 }
 
 // New creates a mesh.
 func New(cfg Config) *Mesh {
 	cfg.Defaults()
 	m := &Mesh{
-		cfg:       cfg,
-		log:       cfg.Logger,
-		now:       cfg.Now,
-		inbox:     make(chan func(), 2048),
-		done:      make(chan struct{}),
-		events:    make(chan Event, 256),
-		startedAt: cfg.Now(),
-		origins:   map[wire.NodeID]*origin{},
-		dedup:     map[dedupKey]struct{}{},
-		links:     map[*linkEntry]bool{},
-		byLink:    map[transport.Link]*linkEntry{},
-		neighbors: map[wire.NodeID][]*linkEntry{},
-		members:   map[wire.NodeID]*Member{},
-		routes:    map[wire.NodeID][]wire.NodeID{},
-		keyCache:  map[wire.NodeID]ed25519.PublicKey{},
+		cfg:         cfg,
+		log:         cfg.Logger,
+		now:         cfg.Now,
+		inbox:       make(chan func(), 2048),
+		done:        make(chan struct{}),
+		events:      make(chan Event, 256),
+		startedAt:   cfg.Now(),
+		origins:     map[wire.NodeID]*origin{},
+		dedup:       map[dedupKey]struct{}{},
+		links:       map[*linkEntry]bool{},
+		byLink:      map[transport.Link]*linkEntry{},
+		neighbors:   map[wire.NodeID][]*linkEntry{},
+		directLinks: map[wire.NodeID][]*linkEntry{},
+		members:     map[wire.NodeID]*Member{},
+		routes:      map[wire.NodeID][]wire.NodeID{},
+		keyCache:    map[wire.NodeID]ed25519.PublicKey{},
 	}
 	m.keyCache[cfg.Identity.NodeID] = cfg.Identity.Pub
 	return m
@@ -346,6 +358,10 @@ func (m *Mesh) Hello() *wire.Hello {
 	if m.cfg.Forward {
 		features = append(features, wire.FeatureForward)
 	}
+	p2pPort := uint16(m.p2pPort.Load())
+	if p2pPort != 0 {
+		features = append(features, wire.FeatureP2P)
+	}
 	return &wire.Hello{
 		Proto:               int(wire.ProtoVersion),
 		Name:                self.Name,
@@ -361,6 +377,7 @@ func (m *Mesh) Hello() *wire.Hello {
 		Endpoints:           m.cfg.Endpoints,
 		Agent:               m.cfg.Agent,
 		StartedAt:           m.startedAt,
+		P2PPort:             p2pPort,
 	}
 }
 
@@ -439,6 +456,7 @@ func (m *Mesh) handleNewLink(l transport.Link) {
 		peerID:      peer.NodeID,
 		peerLSAs:    map[wire.NodeID]*LSA{},
 		peerOrigins: map[wire.NodeID]bool{},
+		direct:      peer.Direct,
 		syncing:     true,
 		syncStart:   m.now(),
 	}
@@ -480,22 +498,17 @@ func (m *Mesh) handleLinkClosed(l transport.Link, err error) {
 	delete(m.links, entry)
 	entry.closing = true
 
-	list := m.neighbors[entry.peerID]
-	for i, e := range list {
-		if e == entry {
-			m.neighbors[entry.peerID] = append(list[:i], list[i+1:]...)
-			break
-		}
-	}
-	if len(m.neighbors[entry.peerID]) == 0 {
-		delete(m.neighbors, entry.peerID)
+	if entry.direct {
+		removeLinkEntry(m.directLinks, entry)
+	} else {
+		removeLinkEntry(m.neighbors, entry)
 	}
 	wasEstablished := entry.established
 	if m.observer != nil && wasEstablished {
 		m.observer.OnLinkClosed(l)
 	}
 	m.emit(Event{Type: "link_down", Name: entry.peer.Name, NodeID: entry.peerID.String(), Data: map[string]any{"error": errString(err)}})
-	if wasEstablished {
+	if wasEstablished && !entry.direct {
 		m.issueOwnLSA("link down")
 	}
 	m.markRoutesDirty()
@@ -557,6 +570,8 @@ func (m *Mesh) handleEnvelope(entry *linkEntry, env *wire.Envelope) {
 		if err := wire.UnmarshalBody(env.Body, &n); err == nil && n.Level == "warn" {
 			m.log.Warn("peer notice", "peer", entry.peer.Name, "code", n.Code, "message", n.Message)
 		}
+	case wire.KindPunch:
+		m.handlePunchEnvelope(entry, env)
 	case wire.KindFileDiscard:
 		var d wire.FileDiscard
 		if err := wire.UnmarshalBody(env.Body, &d); err != nil {
@@ -851,7 +866,11 @@ func (m *Mesh) adjudicate(entry *linkEntry) {
 	entry.pending = nil
 	entry.syncing = false
 	entry.established = true
-	m.neighbors[entry.peerID] = append(m.neighbors[entry.peerID], entry)
+	if entry.direct {
+		m.directLinks[entry.peerID] = append(m.directLinks[entry.peerID], entry)
+	} else {
+		m.neighbors[entry.peerID] = append(m.neighbors[entry.peerID], entry)
+	}
 	entry.link.SetEstablished()
 	if m.observer != nil {
 		m.observer.OnLinkEstablished(entry.link)
@@ -861,8 +880,10 @@ func (m *Mesh) adjudicate(entry *linkEntry) {
 		m.evictMember(id, self.NodeID, reason)
 	}
 
-	m.issueOwnLSA("link up")
-	m.emit(Event{Type: "link_up", Name: entry.peer.Name, NodeID: entry.peerID.String()})
+	if !entry.direct {
+		m.issueOwnLSA("link up")
+	}
+	m.emit(Event{Type: "link_up", Name: entry.peer.Name, NodeID: entry.peerID.String(), Data: map[string]any{"direct": entry.direct}})
 	m.emit(Event{Type: "sync_done", Name: entry.peer.Name, NodeID: entry.peerID.String()})
 
 	// Map phase: deferred, never fatal.
@@ -1590,4 +1611,19 @@ func (m *Mesh) Isolated() bool {
 	out := false
 	m.query(func() { out = len(m.neighbors) == 0 })
 	return out
+}
+
+// removeLinkEntry removes one specific link from a per-peer link index map.
+// Caller must be on the mesh event loop.
+func removeLinkEntry(m map[wire.NodeID][]*linkEntry, target *linkEntry) {
+	list := m[target.peerID]
+	for i, e := range list {
+		if e == target {
+			m[target.peerID] = append(list[:i], list[i+1:]...)
+			break
+		}
+	}
+	if len(m[target.peerID]) == 0 {
+		delete(m, target.peerID)
+	}
 }

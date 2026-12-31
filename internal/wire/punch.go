@@ -10,8 +10,10 @@ const (
 	PunchOffer  = "offer"
 	PunchAnswer = "answer"
 
-	// MaxPunchCandidates bounds candidate addresses in one PunchMsg.
-	MaxPunchCandidates = 8
+	// MaxPunchCandidates bounds host plus reflexive candidate addresses in one
+	// PunchMsg; MaxPunchHostCandidates bounds the host subset.
+	MaxPunchCandidates     = 8
+	MaxPunchHostCandidates = 6
 	// PunchSessionHexLen is the hex length of a 16 byte session identifier.
 	PunchSessionHexLen = 32
 )
@@ -20,11 +22,15 @@ const (
 // a signed KindPunch envelope, relayed hop by hop along Path, and is never
 // flooded into the LSA database.
 type PunchMsg struct {
-	From       string    `json:"from"`
-	To         string    `json:"to"`
-	Session    string    `json:"session"`
-	Mode       string    `json:"mode"`
-	Candidates []string  `json:"candidates"`
+	From    string   `json:"from"`
+	To      string   `json:"to"`
+	Session string   `json:"session"`
+	Mode    string   `json:"mode"`
+	Host    []string `json:"host,omitempty"`
+	Srflx   []string `json:"srflx,omitempty"`
+	// Candidates is populated by Validate/normalize; wire JSON uses host and
+	// srflx so peers can try local candidates before reflexive ones.
+	Candidates []string  `json:"-"`
 	Path       []string  `json:"path"`
 	IssuedAt   time.Time `json:"issued_at"`
 }
@@ -39,7 +45,8 @@ func ValidSession(s string) bool {
 }
 
 // Validate checks structural fields of a PunchMsg (cryptographic checks are
-// performed by the receiver with the envelope signature and sender key).
+// performed by the receiver with the envelope signature and sender key) and
+// fills Candidates in deterministic host-then-srflx order.
 func (p *PunchMsg) Validate() error {
 	if _, err := ParseNodeID(p.From); err != nil {
 		return NewError(CodeProtocolError, "invalid punch from node id")
@@ -53,9 +60,11 @@ func (p *PunchMsg) Validate() error {
 	if p.Mode != PunchOffer && p.Mode != PunchAnswer {
 		return NewError(CodeProtocolError, "invalid punch mode %q", p.Mode)
 	}
-	if len(p.Candidates) == 0 || len(p.Candidates) > MaxPunchCandidates {
-		return NewError(CodeProtocolError, "punch candidates count %d out of range", len(p.Candidates))
+	total := len(p.Host) + len(p.Srflx)
+	if total == 0 || total > MaxPunchCandidates || len(p.Host) > MaxPunchHostCandidates {
+		return NewError(CodeProtocolError, "punch candidates count %d out of range", total)
 	}
+	p.Candidates = append(append([]string(nil), p.Host...), p.Srflx...)
 	if len(p.Path) < 2 || len(p.Path) > MaxPathLen {
 		return NewError(CodeTooManyHops, "punch path length %d out of range", len(p.Path))
 	}

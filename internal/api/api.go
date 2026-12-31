@@ -420,6 +420,7 @@ func memberDTO(m mesh.Member) map[string]any {
 		"endpoints":   m.Endpoints,
 		"forward":     m.Forward,
 		"hop":         m.Hop,
+		"direct":      m.Direct,
 		"via":         m.Via.String(),
 		"state":       m.State,
 		"rtt_ms":      m.RTTMillis,
