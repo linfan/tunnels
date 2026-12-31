@@ -148,6 +148,9 @@ func (c *Coordinator) Start(ctx context.Context) {
 // Close stops all sockets, goroutines and unblocks pending attempts.
 func (c *Coordinator) Close() {
 	c.once.Do(func() {
+		c.mu.Lock()
+		c.closed = true
+		c.mu.Unlock()
 		close(c.doneCh)
 		c.cancel()
 		_ = c.sock.Close()
@@ -270,7 +273,11 @@ func (c *Coordinator) EnsureDirect(ctx context.Context, dst wire.NodeID) bool {
 	c.inflight[dst] = att
 	c.mu.Unlock()
 
-	ok := c.runAttempt(ctx, dst)
+	attCtx, cancelAtt := context.WithCancel(ctx)
+	stopAfter := context.AfterFunc(c.ctx, cancelAtt)
+	ok := c.runAttempt(attCtx, dst)
+	stopAfter()
+	cancelAtt()
 
 	c.mu.Lock()
 	delete(c.inflight, dst)
@@ -319,7 +326,9 @@ func (c *Coordinator) runAttempt(ctx context.Context, dst wire.NodeID) bool {
 		Host:    host,
 		Srflx:   srflx,
 	}
+	c.cfg.Logger.Debug("p2p attempt starting", "dst", dst.String(), "host", host, "srflx", srflx, "session", session)
 	if err := c.mesh.SendPunch(dst, offer); err != nil {
+		c.cfg.Logger.Debug("p2p SendPunch offer failed", "dst", dst.String(), "error", err)
 		c.cfg.Logger.Debug("p2p offer failed to send", "peer", dst.String(), "error", err)
 		return false
 	}
@@ -345,13 +354,9 @@ waitOffer:
 		}
 	}
 
-	if len(answer.Host) > 0 && !c.cfg.DisableHostCandidates {
-		if c.dialPhase(ctx, dst, answer.Host, c.cfg.HostWindow) {
-			c.cfg.Metrics.Counter("tun_p2p_attempt_total", "outcome", "host").Inc()
-			return true
-		}
-	}
-
+	c.cfg.Logger.Debug("p2p offer answered", "dst", dst.String(), "host", answer.Host, "srflx", answer.Srflx)
+	// Warm the outbound UDP NAT mapping right away (tiny fixed datagrams) so both
+	// holes open early, while stream dials still try host candidates first.
 	punchTargets := dedupStrings(append(append([]string(nil), answer.Srflx...), answer.Host...))
 	c.mu.Lock()
 	punchTargets = append(punchTargets, c.observed[session]...)
@@ -362,18 +367,29 @@ waitOffer:
 	punchDone := make(chan struct{})
 	go func() {
 		defer close(punchDone)
-		c.sendPunchLoop(punchCtx, punchTargets, rawSession, c.cfg.PunchWindow+500*time.Millisecond)
+		c.sendPunchLoop(punchCtx, punchTargets, rawSession, c.cfg.HostWindow+c.cfg.PunchWindow+500*time.Millisecond)
 	}()
 	defer func() {
 		stopPunch()
 		<-punchDone
 	}()
 
+	started := time.Now()
+	if len(answer.Host) > 0 && !c.cfg.DisableHostCandidates {
+		if c.dialPhase(ctx, dst, answer.Host, c.cfg.HostWindow) {
+			c.cfg.Metrics.Counter("tun_p2p_attempt_total", "outcome", "host").Inc()
+			c.cfg.Logger.Info("p2p direct tunnel established", "peer", dst.String(), "method", "host", "elapsed", time.Since(started).Round(time.Millisecond).String())
+			return true
+		}
+	}
+
 	// Both directions' NAT mappings are being opened concurrently; try the
 	// reflexive addresses and also retry host addresses inside the punch budget.
 	targets := dedupStrings(append(append([]string(nil), answer.Srflx...), answer.Host...))
+	c.cfg.Logger.Debug("p2p host phase failed, starting punch", "dst", dst.String(), "targets", targets)
 	if c.dialPhase(ctx, dst, targets, c.cfg.PunchWindow) {
 		c.cfg.Metrics.Counter("tun_p2p_attempt_total", "outcome", "punch").Inc()
+		c.cfg.Logger.Info("p2p direct tunnel established", "peer", dst.String(), "method", "hole-punch", "elapsed", time.Since(started).Round(time.Millisecond).String())
 		return true
 	}
 	c.cfg.Metrics.Counter("tun_p2p_attempt_total", "outcome", "failed").Inc()
@@ -410,7 +426,10 @@ func (c *Coordinator) respondToOffer(offer *wire.PunchMsg) {
 		Host:    host,
 		Srflx:   srflx,
 	}
-	_ = c.mesh.SendPunch(fromID, answer)
+	c.cfg.Logger.Debug("p2p sending offer answer", "peer", fromID.String(), "host", host, "srflx", srflx)
+	if err := c.mesh.SendPunch(fromID, answer); err != nil {
+		c.cfg.Logger.Debug("p2p SendPunch answer failed", "peer", fromID.String(), "error", err)
+	}
 
 	ctx, cancel := context.WithTimeout(c.ctx, c.cfg.PunchWindow+500*time.Millisecond)
 	defer cancel()
@@ -428,6 +447,7 @@ func (c *Coordinator) respondToOffer(offer *wire.PunchMsg) {
 }
 
 func (c *Coordinator) sendPunchLoop(ctx context.Context, addrs []string, rawSession [16]byte, maxDur time.Duration) {
+	c.cfg.Logger.Debug("p2p sendPunchLoop start", "targets", addrs)
 	targets := filterCandidateAddrs(addrs)
 	if len(targets) == 0 {
 		return
@@ -472,8 +492,10 @@ func (c *Coordinator) dialPhase(ctx context.Context, dst wire.NodeID, candidates
 		go func(addr string) {
 			l, err := c.sock.DialDirect(phaseCtx, addr)
 			if err != nil || l == nil {
+				c.cfg.Logger.Debug("p2p candidate dial failed", "addr", addr, "error", err)
 				return
 			}
+			c.cfg.Logger.Debug("p2p candidate QUIC handshake ok, waiting mesh establish", "addr", addr, "peer", l.Peer().Name)
 			if l.Peer().NodeID != dst {
 				go func() { _ = l.Close(wire.CodeAuthFailed, "unexpected peer for candidate") }()
 				return

@@ -135,6 +135,9 @@ func (s *P2PSocket) SendPunchPacket(to string, session [16]byte) error {
 	copy(pkt[:len(punchMagic)], punchMagic)
 	copy(pkt[len(punchMagic):], session[:])
 	_, err = s.udp.WriteToUDP(pkt[:], udpAddr)
+	if err != nil {
+		s.cfg.Logger.Debug("p2p socket: punch write error", "to", to, "error", err)
+	}
 	return err
 }
 
@@ -359,6 +362,8 @@ func (d *demuxPacketConn) Close() error                      { return d.conn.Clo
 func (d *demuxPacketConn) LocalAddr() net.Addr               { return d.conn.LocalAddr() }
 func (d *demuxPacketConn) SetDeadline(t time.Time) error     { return d.conn.SetDeadline(t) }
 func (d *demuxPacketConn) SetReadDeadline(t time.Time) error { return d.conn.SetReadDeadline(t) }
+func (d *demuxPacketConn) SetReadBuffer(size int) error      { return d.conn.SetReadBuffer(size) }
+func (d *demuxPacketConn) SetWriteBuffer(size int) error     { return d.conn.SetWriteBuffer(size) }
 func (d *demuxPacketConn) SetWriteDeadline(t time.Time) error {
 	return d.conn.SetWriteDeadline(t)
 }
@@ -388,6 +393,7 @@ func (s *P2PSocket) acceptLoop(ctx context.Context) {
 }
 
 func (s *P2PSocket) handleInbound(ctx context.Context, conn *quic.Conn) {
+	s.cfg.Logger.Debug("p2p socket: inbound QUIC accepted", "remote", conn.RemoteAddr().String())
 	peerID, err := tlsPeerIdentity(conn.ConnectionState().TLS)
 	if err != nil {
 		s.cfg.Metrics.Counter("tun_auth_failures_total").Inc()
@@ -404,10 +410,12 @@ func (s *P2PSocket) handleInbound(ctx context.Context, conn *quic.Conn) {
 	sess := newQUICSession(conn, ctrl, s.cfg)
 	hs, err := handshake(&quicControl{sess: sess}, s.cfg, peerID, false, true)
 	if err != nil {
+		s.cfg.Logger.Debug("p2p socket: inbound HELLO failed", "remote", conn.RemoteAddr().String(), "error", err)
 		s.cfg.Metrics.Counter("tun_auth_failures_total").Inc()
 		_ = sess.close(wire.CodeAuthFailed, "handshake failed")
 		return
 	}
+	s.cfg.Logger.Debug("p2p socket: inbound HELLO ok", "peer", hs.hello.Name)
 	pinfo := peerInfoFrom(hs.hello, conn.RemoteAddr().String(), "udp", hs.peerID)
 	pinfo.Direct = true
 	link := newLink(s.cfg, pinfo, "udp")
@@ -432,6 +440,7 @@ func (s *P2PSocket) DialDirect(ctx context.Context, addr string) (Link, error) {
 	prepareQUICTLS(tlsConf)
 	conn, err := s.tr.Dial(ctx, udpAddr, tlsConf, s.quicConfig())
 	if err != nil {
+		s.cfg.Logger.Debug("p2p socket: QUIC tr.Dial error", "addr", addr, "error", err)
 		s.cfg.Metrics.Counter("tun_auth_failures_total").Inc()
 		return nil, err
 	}

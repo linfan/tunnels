@@ -643,3 +643,21 @@ func (m *Mesh) WaitMember(name string, timeout time.Duration) bool {
 	}
 	return false
 }
+
+// CloseDirectLinks closes established point to point direct links to peer and
+// returns how many links were closed. LSA neighbour links are left untouched.
+func (m *Mesh) CloseDirectLinks(peer wire.NodeID) int {
+	var links []transport.Link
+	m.query(func() {
+		for _, e := range m.directLinks[peer] {
+			if !e.closing {
+				e.closing = true
+				links = append(links, e.link)
+			}
+		}
+	})
+	for _, l := range links {
+		go func(l transport.Link) { _ = l.Close(wire.CodeGoaway, "direct links closed") }(l)
+	}
+	return len(links)
+}
