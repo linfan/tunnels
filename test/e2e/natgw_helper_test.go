@@ -282,3 +282,10 @@ func buildUDPPacket(srcIP, dstIP net.IP, sport, dport uint16, payload []byte, id
 	binary.BigEndian.PutUint16(u[6:8], ck)
 	return pkt
 }
+
+func init() {
+	if os.Getenv("TUN_NETNS_HELPER") == "natgw" {
+		runNATGateway()
+		os.Exit(0)
+	}
+}

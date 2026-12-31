@@ -1,4 +1,4 @@
-//go:build e2e
+//go:build e2e && linux
 
 package e2e
 
@@ -35,8 +35,6 @@ func init() {
 		nsRunTCPRoundTrip()
 	case "probe":
 		nsRunProbe()
-	case "natgw":
-		runNATGateway()
 	case "sysctl":
 		if err := os.WriteFile(os.Getenv("NS_SYSCTL_FILE"), []byte(os.Getenv("NS_SYSCTL_VAL")), 0o644); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -142,7 +140,7 @@ func nsRunProbe() {
 }
 
 // TestP2PNATNamespaceAcceptance runs three network namespaces (two private
-// LANs behind real Linux MASQUERADE NAT gateways and one public relay C) and
+// LANs behind Port-Restricted Cone NAT gateways and one public relay C) and
 // executes real `tun` CLI processes in them to verify:
 //   - isolated private networks cannot reach each other's LAN addresses;
 //   - A mapping a port on B first tries LAN direct, then UDP hole punching via
@@ -156,27 +154,29 @@ func TestP2PNATNamespaceAcceptance(t *testing.T) {
 		runP2PNATInner(t)
 		return
 	}
+	runInNetnsLab(t, "TestP2PNATNamespaceAcceptance")
+}
 
+// runInNetnsLab re-executes the single named top-level test inside a fresh
+// user+mount+network namespace with a freshly built `tun` binary path exported.
+func runInNetnsLab(t *testing.T, topTestName string) {
+	t.Helper()
 	unsharePath, err := exec.LookPath("unshare")
 	if err != nil {
 		t.Skipf("unshare not available: %v", err)
 	}
-	for _, tool := range []string{"ip"} {
-		if _, err := exec.LookPath(tool); err != nil {
-			// Debian/Ubuntu sbin paths.
-			found := false
-			for _, dir := range []string{"/usr/sbin", "/sbin", "/usr/bin"} {
-				if st, serr := os.Stat(filepath.Join(dir, tool)); serr == nil && !st.IsDir() {
-					found = true
-					break
-				}
-			}
-			if !found {
-				t.Skipf("%s not available", tool)
+	if _, err := exec.LookPath("ip"); err != nil {
+		found := false
+		for _, dir := range []string{"/usr/sbin", "/sbin", "/usr/bin"} {
+			if st, serr := os.Stat(filepath.Join(dir, "ip")); serr == nil && !st.IsDir() {
+				found = true
+				break
 			}
 		}
+		if !found {
+			t.Skipf("ip tool not available")
+		}
 	}
-	// Probe whether user+net namespace creation works on this kernel.
 	probe := exec.Command(unsharePath, "-r", "-m", "-n", "true")
 	if out, err := probe.CombinedOutput(); err != nil {
 		t.Skipf("network namespaces unavailable: %v (%s)", err, out)
@@ -194,8 +194,8 @@ func TestP2PNATNamespaceAcceptance(t *testing.T) {
 	}
 
 	workDir := t.TempDir()
-	cmd := exec.Command(unsharePath, "-r", "-m", "-n", os.Args[0],
-		"-test.run=^TestP2PNATNamespaceAcceptance$", "-test.v", "-test.timeout=3m")
+	cmd := exec.Command(unsharePath, "-r", "-m", "-n", selfExe(),
+		"-test.run=^"+topTestName+"$", "-test.v", "-test.timeout=3m")
 	cmd.Env = append(os.Environ(),
 		"TUN_NETNS_ROLE=inner",
 		"TUN_BIN_PATH="+tunBin,
@@ -204,7 +204,7 @@ func TestP2PNATNamespaceAcceptance(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	t.Logf("namespace test output:\n%s", out)
 	if err != nil {
-		t.Fatalf("isolated NAT namespace test failed: %v", err)
+		t.Fatalf("isolated namespace test failed: %v", err)
 	}
 }
 
