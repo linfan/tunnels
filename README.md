@@ -192,11 +192,11 @@ mixed carriers) with byte exact round trips, network wide mapping visibility,
 and file push plus pull for four node pairs with checksum verification.
 
 On Linux with `unshare`, `ip` and `/dev/net/tun`, `make e2e` also runs isolated
-network namespace scenarios with real `tun` CLI processes (star topology
-disabled via in-process P2P config for the star acceptance, enabled for the P2P
-tests) backed by userspace TUN NAT gateways (`internal/app/p2p_test.go` covers
-in-process cases; `test/e2e/nat_p2p_test.go` and `test/e2e/lan_fallback_p2p_test.go`
-cover the namespace cases):
+network namespace scenarios with real `tun` CLI processes backed by userspace
+TUN NAT gateways (`internal/app/p2p_test.go` covers in-process cases; the
+original five-node star acceptance leaves P2P off in its in-process harness,
+while `test/e2e/nat_p2p_test.go` and `test/e2e/lan_fallback_p2p_test.go` cover
+the namespace scenarios):
 
 - two different LANs behind cone NAT: A->B UDP hole punching succeeds via C
   coordination, 2 MiB of mapping traffic and a file push add zero bytes on C's
