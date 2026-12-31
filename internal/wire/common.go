@@ -78,6 +78,7 @@ const (
 	KindNameConflict uint8 = 0x0A
 	KindNotice       uint8 = 0x0B
 	KindFileDiscard  uint8 = 0x0C
+	KindPunch        uint8 = 0x0D
 )
 
 // Envelope flag bits.

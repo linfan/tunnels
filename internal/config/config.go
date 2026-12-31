@@ -55,6 +55,8 @@ var Options = []Option{
 	{Name: "connect", Env: "TUN_CONNECT", Kind: KindStrings, Usage: "tunnel endpoint to dial (repeatable)"},
 	{Name: "forward", Env: "TUN_FORWARD", Kind: KindBool, Default: "true", Usage: "relay streams for other instances"},
 	{Name: "endpoints", Env: "TUN_ENDPOINTS", Kind: KindStrings, Usage: "endpoints advertised in the LSA"},
+	{Name: "p2p", Env: "TUN_P2P", Kind: KindBool, Default: "true", Usage: "establish direct point to point tunnels before relaying"},
+	{Name: "p2p-port", Env: "TUN_P2P_PORT", Kind: KindInt, Default: "0", Usage: "UDP port for point to point tunnels and NAT traversal (0 = ephemeral)"},
 
 	// Mesh
 	{Name: "name-conflict-policy", Env: "TUN_NAME_CONFLICT_POLICY", Kind: KindString, Default: "incumbent-wins", Usage: "incumbent-wins or tie-break"},

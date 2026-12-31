@@ -614,6 +614,8 @@ func runInstance(env Env, mode string, args []string) int {
 		Agent:              "tun/" + Version,
 		Logger:             logger,
 		Forward:            cfg.Bool("forward"),
+		P2P:                cfg.Bool("p2p"),
+		P2PPort:            cfg.Int("p2p-port"),
 		Endpoints:          advertisedEndpoints(cfg),
 		E2E:                cfg.String("e2e"),
 		NameConflictPolicy: cfg.String("name-conflict-policy"),
@@ -821,6 +823,9 @@ func validateInstance(cfg *config.Config, mode string) []string {
 	}
 	if cfg.Int("max-file-rate") < 0 {
 		add("--max-file-rate must not be negative")
+	}
+	if p := cfg.Int("p2p-port"); p < 0 || p > 65535 {
+		add("--p2p-port must be between 0 and 65535")
 	}
 	if _, err := parseExports(cfg); err != nil {
 		add("%v", err)

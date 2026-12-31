@@ -33,6 +33,8 @@ type Config struct {
 	Metrics  *obs.Registry
 
 	Forward            bool
+	P2P                bool
+	P2PPort            int
 	Endpoints          []string
 	E2E                string
 	NameConflictPolicy string

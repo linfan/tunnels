@@ -13,6 +13,7 @@ const (
 	FeatureValidate = "validate"
 	FeatureE2E      = "e2e-v1"
 	FeatureFile     = "file-v1"
+	FeatureP2P      = "p2p-v1"
 )
 
 // hello_ack status values.
@@ -45,6 +46,8 @@ type Hello struct {
 	Endpoints           []string  `json:"endpoints"`
 	Agent               string    `json:"agent"`
 	StartedAt           time.Time `json:"started_at"`
+	P2PPort             uint16    `json:"p2p_port,omitempty"`
+	Direct              bool      `json:"direct,omitempty"`
 }
 
 // HasFeature reports whether the peer declared a feature.
